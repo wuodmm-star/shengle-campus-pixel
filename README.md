@@ -61,7 +61,7 @@ sh build.sh      # 生成上一级的 index.html
 
 ## 用到的开源作品
 
-- 画面引擎：[Texel Splatting](https://github.com/dylanebert/texel-splatting)，© 2026 Dylan Ebert，MIT 许可，见 [`LICENSE-texel-splatting.txt`](LICENSE-texel-splatting.txt)
+- 画面引擎：[Texel Splatting](https://github.com/dylanebert/texel-splatting)，© 2026 Dylan Ebert，MIT 许可，见 [`src/engine/LICENSE`](src/engine/LICENSE)
 - 路上的人：[Quaternius](https://quaternius.com) 的 Ultimate Modular Men / Women，CC0
 
 其余部分 © 2026 wuodmm-star。
