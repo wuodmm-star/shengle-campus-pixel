@@ -95,8 +95,8 @@ window.FIXES = [{
 
     // ---------------------------------------------------------------- platform and the two flights of steps
     const PH = 5.5, R0 = 14.3, VC = 50.5, arc = v => v >= VC ? R0 : Math.sqrt(Math.max(0, R0 * R0 - (VC - v) ** 2)), diag = v => v - 18.1, V = [37, 40.9, 43.1, 47.7, 50.1, 54.9], Yv = v => v <= V[0] ? PH : v < V[1] ? PH - (v - V[0]) / (V[1] - V[0]) * 1.5 : v <= V[2] ? 4 : v < V[3] ? 4 - (v - V[2]) / (V[3] - V[2]) * 1.95 : v <= V[4] ? 2.05 : v < V[5] ? 2.05 * (V[5] - v) / (V[5] - V[4]) : 0;
-    const arcPts = []; for (let i = 0; i <= 18; i++) { const w = -Math.PI / 2 + (i / 18 - .5) * 2 * 1.226; arcPts.push([UC + Math.cos(w) * R0, VC + Math.sin(w) * R0]); } // front edge of the platform from west to east (v = 37 at both ends)
-    const plat = [[UC - 18.9, 37], ...arcPts.filter(q => q[1] < 37), [UC + 18.9, 37], [UC + 11.4, 29.5], [UC + 11.4, 20], [UC - 11.4, 20], [UC - 11.4, 29.5]]; k.slab(plat, 0, PH, stone, pave); k.deck(plat, PH);
+    const arcPts = [], AE = Math.acos((VC - 37) / R0); for (let i = 0; i <= 8; i++) { const w = -Math.PI / 2 + (i / 8 - .5) * 2 * AE; arcPts.push([UC + Math.cos(w) * R0, VC + Math.sin(w) * R0]); } // front edge of the platform from west to east (v = 37 at both ends)
+    const plat = [[UC - 18.9, 37], ...arcPts, [UC + 18.9, 37], [UC + 11.4, 29.5], [UC + 11.4, 20], [UC - 11.4, 20], [UC - 11.4, 29.5]]; k.slab(plat, 0, PH, stone, pave); k.deck(plat, PH);
     for (const sg of [1, -1]) {
       const flights = [[V[0], V[1], PH, 4, 10], [V[2], V[3], 4, 2.05, 13], [V[4], V[5], 2.05, 0, 14]], A = (f, v) => UC + sg * f(v), wind = q => sg > 0 ? q : [...q].reverse();
       const tread = (a, b, y) => { k.poly(wind([[A(arc, a), a, y], [A(diag, a), a, y], [A(diag, b), b, y], [A(arc, b), b, y]]), step); k.deck([[A(arc, a), a], [A(diag, a), a], [A(diag, b), b], [A(arc, b), b]], y); };

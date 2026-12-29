@@ -61,7 +61,7 @@ async function main() {
   }
 
   // ------------------------------------------------------------------ season and time
-  let season = 3, hour = 15, running = !calm, redraw = true, cut = true, night = 0, lastSun = [0, 0, 0], time = 0;
+  let season = 1, hour = 15, running = !calm, redraw = true, cut = true, night = 0, lastSun = [0, 0, 0], time = 0;
   const DECL = [8, 21, -4, -23], START = [16.3, 17.2, 16.2, 14.6], PHI = C.lat0 * D2R;
   function setSeason(s, keepHour) {
     season = s; root.dataset.season = SEASON[s]; document.querySelectorAll('#seasons button').forEach((b, i) => b.setAttribute('aria-pressed', i === s)); if (!keepHour) hour = START[s];
@@ -122,7 +122,7 @@ async function main() {
   }
 
   // ------------------------------------------------------------------ walking and flying
-  let mode = 0; const me = { x: -104.6, z: -704, y: 0, vy: 0, yaw: Math.PI, pitch: 0 }, bird = { x: -60, z: -170, d: 700, yaw: .3, pitch: .72 }, key = {}; let bike = false, joyRun = false, joy = { x: 0, y: 0 }, bob = 0, fly = null; const cam = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+  let mode = 0; const me = { x: -135.5, z: -140.6, y: 0, vy: 0, yaw: -.85, pitch: .04 }, bird = { x: -60, z: -170, d: 700, yaw: .3, pitch: .72 }, key = {}; let bike = false, joyRun = false, joy = { x: 0, y: 0 }, bob = 0, fly = null; const cam = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
   function blocked(x, z, y) {
     if (x < U0 + 4 || x > U0 + W - 4 || z < -V1 + 4 || z > -V1 + H - 4) return true;
     for (const [a, b] of [[.28, 0], [-.28, 0], [0, .28], [0, -.28]]) { if (topAt(x + a, z + b, y) > y + .62 || lowAt(x + a, z + b, y)) return true; if (season !== 3 && wetAt(x + a, z + b)) return true; }
@@ -188,7 +188,7 @@ async function main() {
 
   // ------------------------------------------------------------------ buttons
   document.querySelectorAll('#seasons button').forEach((b, i) => b.addEventListener('click', () => setSeason(i)));
-  $('go').addEventListener('click', () => enter(1 - mode)); $('start').addEventListener('click', () => { teleport(-104.6, 704, Math.PI); cut = false; enter(1); }); $('peek').addEventListener('click', () => { $('intro').hidden = true; root.dataset.started = 1; canvas.focus(); });
+  $('go').addEventListener('click', () => enter(1 - mode)); $('start').addEventListener('click', () => { teleport(-135.5, 140.6, -.85); me.pitch = .04; cut = false; enter(1); }); $('peek').addEventListener('click', () => { $('intro').hidden = true; root.dataset.started = 1; canvas.focus(); });
   $('fly').addEventListener('click', () => { if (!mode) enter(1); setAir(!air); canvas.focus(); }); $('fly').hidden = !EDIT; if (EDIT) { root.dataset.edit = 1; $('intro').hidden = true; }
   $('bike').addEventListener('click', ride); $('mapb').addEventListener('click', bigMap); $('name').addEventListener('click', () => { names = !names; $('name').setAttribute('aria-pressed', names); store('names', names ? 1 : 0); }); $('name').setAttribute('aria-pressed', names);
   const SIZES = [[512, '粗'], [768, '中'], [1024, '细']], showPx = () => $('px').textContent = '颗粒 ' + (SIZES.find(s => s[0] === probe) || SIZES[1])[1]; let busy = false; $('px').addEventListener('click', async () => { if (busy) return; busy = true; const i = SIZES.findIndex(s => s[0] === probe); await setProbe(SIZES[(i + 1) % 3][0]); store('probe2', probe); busy = false; }); const setProbe = async s => { await makeSplat(s); cut = true; resize(); showPx(); }; showPx();
@@ -235,7 +235,7 @@ async function main() {
       const v = made.get(name); made.delete(name); made.set(name, v); Object.assign(w, v.w); G = v.G; unsure(v.fixes); await makeSplat(probe); shown = name; for (const [k, o] of made) if (made.size > 3 && k !== name) { made.delete(k); await device.queue.onSubmittedWorkDone(); o.G.drop(); } resize(); cut = redraw = true; drawMap();
     } finally { busyW = null; done(); }
   }
-  let hold = false; const hot = window.claude?.hot, boot = d => { setSeason(d.season ?? (SEASON.indexOf(location.hash.slice(1)) + 1 || 4) - 1); if (d.hour !== undefined) hour = d.hour; if (d.me) { Object.assign(me, d.me); Object.assign(bird, d.bird); if (d.started) { $('intro').hidden = true; root.dataset.started = 1; } } setMode(d.mode ? 1 : 0, true); };
+  let hold = false; const hot = window.claude?.hot, boot = d => { setSeason(d.season ?? (SEASON.indexOf(location.hash.slice(1)) + 1 || 2) - 1); if (d.hour !== undefined) hour = d.hour; if (d.me) { Object.assign(me, d.me); Object.assign(bird, d.bird); if (d.started) { $('intro').hidden = true; root.dataset.started = 1; } } setMode(d.mode ? 1 : 0, true); };
   hot?.snapshot?.(() => ({ season, hour, mode, me: { ...me }, bird: { ...bird }, started: $('intro').hidden })); hot?.ready ? hot.ready(d => boot(d || {})) : boot(hot?.data ?? {}); if (!root.dataset.season) boot({});
   resize(); clock(); move(0); draw(0); await device.queue.onSubmittedWorkDone(); await say(1, '好了'); $('load').hidden = true; requestAnimationFrame(t => { last = t; frame(t); });
   const pose = () => ({ u: +cam.x.toFixed(3), v: +(-cam.z).toFixed(3), y: +cam.y.toFixed(3), yaw: +cam.yaw.toFixed(5), pitch: +cam.pitch.toFixed(5), fov: FOV, mode, air, season, hour: +hour.toFixed(2) });
