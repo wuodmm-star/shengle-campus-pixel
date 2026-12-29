@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>像素盛乐校区</title>
+<meta name="claude:search" content="A pixel-art 3D map of a real university campus at true human scale, built from satellite pictures. Visitors walk through it in first person or look from above, switch between spring, summer, autumn and winter, and move the time of day to see traced shadows, sunsets and lit windows. Rendered with texel splatting on WebGPU.">
+<style>
+:root{color-scheme:dark;--bg:#0c0a09;--border:#282420;--text:#f0ece8;--text2:#c0b8b0;--muted:#a09890;--accent:#d49560;--panel:rgba(12,10,9,.8)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;overflow:hidden;background:var(--bg);color:var(--text2);font:13px/1.5 system-ui,-apple-system,"Microsoft YaHei","PingFang SC",sans-serif;-webkit-font-smoothing:antialiased;user-select:none;-webkit-user-select:none}
+#view{position:fixed;inset:0;width:100%;height:100%;image-rendering:pixelated;touch-action:none;outline:0;cursor:grab}
+[data-mode=walk] #view{cursor:crosshair}
+.panel{position:fixed;background:var(--panel);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1px solid var(--border);z-index:10}
+button{font:inherit;color:var(--text2);background:transparent;border:0;min-height:36px;padding:0 12px;cursor:pointer;white-space:nowrap;transition:background .12s ease-out,color .12s ease-out}
+button:hover{background:rgba(255,255,255,.06)}button[aria-pressed=true]{background:rgba(212,149,96,.16);color:var(--accent)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+[hidden]{display:none!important}
+#seasons{top:16px;left:16px;display:flex}#seasons button{font-size:15px;min-width:46px}#seasons button+button,#tools button+button{border-left:1px solid var(--border)}
+#tools{top:16px;right:16px;display:flex}#go{color:var(--accent)}
+#time{bottom:16px;right:16px;display:flex;align-items:center;gap:10px;padding:0 4px 0 12px}
+#clock{font:12px/1 "JetBrains Mono",ui-monospace,Consolas,monospace;width:38px}
+#slider{width:200px;height:36px;margin:0;appearance:none;-webkit-appearance:none;background:transparent;cursor:pointer}
+#slider::-webkit-slider-runnable-track{height:6px;background:var(--border)}#slider::-webkit-slider-thumb{-webkit-appearance:none;width:4px;height:20px;margin-top:-7px;background:var(--muted)}#slider:hover::-webkit-slider-thumb,#slider:active::-webkit-slider-thumb{background:var(--accent)}
+#slider::-moz-range-track{height:6px;background:var(--border)}#slider::-moz-range-thumb{width:4px;height:20px;border:0;border-radius:0;background:var(--muted)}
+#fps{right:16px;bottom:62px;padding:4px 8px;font:11px/1.2 "JetBrains Mono",ui-monospace,Consolas,monospace;color:var(--muted)}
+#map{left:16px;bottom:16px;width:206px;padding:6px}
+#mapc{display:block;width:100%;image-rendering:pixelated;cursor:pointer}
+#map footer{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-left:4px}#where{font-size:12px;line-height:1.35}#mapb{margin:0 -6px -6px 0;flex:none}
+#map.big{width:min(94vw,calc((100vh - 140px)*.973));left:50%;transform:translateX(-50%);z-index:20}
+#labels{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+#labels button{position:absolute;left:0;top:0;display:none;pointer-events:auto;min-height:24px;padding:0 8px;font-size:12px;line-height:22px;background:var(--panel);border:1px solid var(--border);color:var(--text)}#labels button:hover{color:var(--accent)}#labels .guess{border-style:dashed;border-color:var(--accent);color:var(--accent)}
+#intro{left:16px;top:76px;width:min(340px,calc(100vw - 32px));padding:20px 20px 18px}
+h1{font-size:26px;line-height:1.2;font-weight:600;margin:0 0 10px;color:var(--text)}#intro p{margin:0 0 12px;font-size:14px;line-height:1.65}#intro .do{display:flex;gap:8px;margin-top:16px}#intro button{min-height:44px;border:1px solid var(--border);font-size:14px;padding:0 16px}#start{background:var(--accent);color:#140d07;font-weight:600}#start:hover{background:#e3a873}
+#help{left:50%;bottom:16px;transform:translateX(-50%);padding:8px 14px;font-size:12px;text-align:center;max-width:calc(100vw - 560px)}#help p{margin:0}[data-mode=walk] .sky,[data-mode=sky] .walk{display:none}
+kbd{font:11px "JetBrains Mono",ui-monospace,Consolas,monospace;color:var(--text);background:rgba(255,255,255,.06);border:1px solid var(--border);padding:1px 5px}
+#load{position:fixed;inset:0;background:#1a1816;display:grid;place-content:center;gap:16px;text-align:center;z-index:100;padding:24px}#load i{display:block;width:200px;height:3px;background:#252220;margin:auto}#bar{display:block;height:100%;width:2%;background:var(--accent)}#loadmsg{max-width:420px;font-size:14px;line-height:1.7}.bad i{display:none!important}
+#stick{position:fixed;width:120px;height:120px;margin:-60px 0 0 -60px;border-radius:50%;border:2px solid var(--border);background:var(--panel);pointer-events:none;z-index:9}#knob{position:absolute;left:38px;top:38px;width:40px;height:40px;border-radius:50%;background:var(--accent);opacity:.6}
+#cross{position:fixed;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:rgba(255,255,255,.6);pointer-events:none}[data-mode=sky] #cross,[data-mode=sky] #bike{display:none}
+[data-edit] #help,[data-air] #bike{display:none}
+[data-clean] :is(.panel,#labels,#cross){display:none!important}
+.touch{display:none}@media(pointer:coarse){.touch{display:block}#help{display:none}button{min-height:44px}}
+@media(max-width:1000px){#help{display:none}}
+@media(max-width:700px){#seasons,#tools{left:8px;right:auto;top:8px}#tools{top:58px}#seasons button{min-width:44px;padding:0 9px}#tools button{padding:0 10px}#intro{top:auto;bottom:16px}#map{width:136px;left:8px;bottom:62px}#where{display:none}#time{left:8px;right:8px;bottom:8px}#slider{flex:1;width:auto}#fps{display:none}:root:not([data-started]) :is(#map,#time){display:none}}
+@media(max-height:480px){#intro{top:8px;padding:12px 16px}#intro p{margin-bottom:6px;font-size:13px}#intro p.more{display:none}#map{width:112px}#where{display:none}#intro .do{margin-top:8px}:root:not([data-started]) :is(#map,#seasons){display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<canvas id="view" tabindex="0" aria-label="盛乐校区像素三维地图"></canvas><div id="cross"></div><div id="labels"></div>
+<div id="seasons" class="panel" role="group" aria-label="季节"><button type="button">春</button><button type="button">夏</button><button type="button">秋</button><button type="button">冬</button></div>
+<div id="tools" class="panel"><button id="go" type="button">第一人称</button><button id="fly" type="button" aria-pressed="false" title="自由飞：E 升高，Q 降低" hidden>自由飞</button><button id="bike" type="button" aria-pressed="false">骑车</button><button id="name" type="button" aria-pressed="true">楼名</button><button id="px" type="button" title="画面颗粒的粗细，越细越吃显卡">颗粒 中</button></div>
+<section id="intro" class="panel"><h1>像素盛乐校区</h1><p>内蒙古师范大学盛乐校区，按真人比例搭建，眼睛离地 1.65 米。</p><p class="more">楼和路照 2026 年 4 月的卫星图。12 月 23 日的卫星图上校园盖着雪，所以先看冬天。</p><p class="touch">左半边屏幕按住拖动是走路，右半边拖动是转头。</p><div class="do"><button id="start" type="button">从北门走进去</button><button id="peek" type="button">先从高处看</button></div></section>
+<div id="map" class="panel"><canvas id="mapc" aria-label="小地图，点一下就到那里"></canvas><footer><span id="where"></span><button id="mapb" type="button">放大</button></footer></div>
+<aside id="help" class="panel"><p class="walk"><kbd>W A S D</kbd> 走 <kbd>Shift</kbd> 跑 <kbd>F</kbd> 骑车 <kbd>空格</kbd> 跳，点一下画面用鼠标转头，<kbd>H</kbd> 藏起按钮</p><p class="sky">拖动平移，滚轮远近，右键拖动旋转，双击地面就站到那里</p></aside>
+<div id="time" class="panel"><span id="clock">15:00</span><input id="slider" type="range" min="0" max="1439" value="900" aria-label="一天里的时间"><button id="run" type="button" aria-pressed="true">停</button></div>
+<div id="fps" class="panel"></div>
+<div id="stick" hidden><div id="knob"></div></div>
+<div id="load"><i><b id="bar"></b></i><span id="loadmsg">正在打开</span></div>
+<!--SCRIPTS-->
+</body></html>
