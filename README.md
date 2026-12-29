@@ -2,7 +2,9 @@
 
 内蒙古师范大学盛乐校区的像素风三维地图。按真人比例搭建（1 格 = 1 米，眼睛离地 1.65 米），可以第一人称走进去，也可以从高处看；春夏秋冬随时切换，时间也能拖。
 
-### [⬇ 点这里下载](https://github.com/wuodmm-star/shengle-campus-pixel/releases/latest/download/shengle-campus-pixel.html)（5.8 MB，下载后双击就能看）
+### [⬇ 国内下载（Gitee）](https://gitee.com/aguda-mu/shengle-campus-pixel/releases/download/latest/shengle-campus-pixel.html) · [GitHub 下载](https://github.com/wuodmm-star/shengle-campus-pixel/releases/latest/download/shengle-campus-pixel.html)
+
+两个链接是同一个文件，5.8 MB，下载后双击就能看，不用登录。
 
 ![秋天傍晚的钟楼](docs/tower.jpg)
 
@@ -14,7 +16,7 @@
 
 ## 怎么打开
 
-1. [下载这个文件](https://github.com/wuodmm-star/shengle-campus-pixel/releases/latest/download/shengle-campus-pixel.html)。
+1. 下载这个文件：[国内（Gitee）](https://gitee.com/aguda-mu/shengle-campus-pixel/releases/download/latest/shengle-campus-pixel.html) 或 [GitHub](https://github.com/wuodmm-star/shengle-campus-pixel/releases/latest/download/shengle-campus-pixel.html)。
 2. 双击打开。只有这一个文件，不用装东西，也不用联网。
 3. 等 20 秒左右，楼、树和影子都是当场算出来的。
 
