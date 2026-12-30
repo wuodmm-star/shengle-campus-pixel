@@ -1,11 +1,11 @@
 // 盛乐校区 in the Texel Splatting engine (engine: Dylan Ebert, MIT licence).
 import { loadWorld, treeMesh, bareMesh, clumps, TREE, WATER, rnd, M } from './world.js';
-import { buildBVH, sceneBounds } from './bvh.js';
-import { createSplat, prepare } from './splat';
+import { buildTree, buildBVH, sceneBounds } from './bvh.js';
+import { createSplat, prepare, prepareScene } from './splat'; import { createSnow } from './snow.js'; import { spot } from './kit.js';
 import { SEASON, GROUND, LEAF, WALLC, ROOFC, rgbOf } from './palette.js';
 import { lookAt, multiply, perspective } from '../engine/math';
 import { createGodRays } from '../engine/godrays';
-import { createClouds } from './clouds.js';
+import { createClouds, prepareClouds } from './clouds.js';
 import { createPostProcess } from './post';
 import { createSky, sampleGradient, lightDirection, shadowFade, uploadSky, uploadSkyScene } from '../engine/sky';
 
@@ -22,9 +22,9 @@ async function main() {
   const device = await adapter.requestDevice(), canvas = $('view'), ctx = canvas.getContext('webgpu'), format = navigator.gpu.getPreferredCanvasFormat(); ctx.configure({ device, format, alphaMode: 'opaque' });
   let dead = false; device.lost.then(i => { if (i.reason !== 'destroyed') { dead = true; $('load').hidden = false; $('loadmsg').textContent = '显卡中断了，请刷新页面。'; } }); device.addEventListener?.('uncapturederror', e => console.error('GPU', e.error.message));
   const buf = (data, usage) => { const b = device.createBuffer({ size: Math.max(16, (data.byteLength + 3) & ~3), usage: usage | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(b, 0, data.buffer || data, data.byteOffset || 0, data.byteLength); return b; }, BU = GPUBufferUsage;
-  const pipes = prepare(device, { U0: window.CAMPUS.U0, V1: window.CAMPUS.V1, W: window.CAMPUS.W, H: window.CAMPUS.H, K: window.GEO.K, joints: window.FOLK.joints }); pipes.catch(() => { });
+  const campusSize = { U0: window.CAMPUS.U0, V1: window.CAMPUS.V1, W: window.CAMPUS.W, H: window.CAMPUS.H, K: window.GEO.K, joints: window.FOLK.joints }, pipes = prepare(device, campusSize); pipes.catch(() => { }); const cloudPipes = prepareClouds(device), godrays = createGodRays(device), post = createPostProcess(device, format); cloudPipes.catch(() => { }); // compiled while the campus is being built
   const w = await loadWorld((p, t) => say(.05 + p, t), window.FIXES || []), { C, W, H, U0, V1, cell } = w, hAt = (x, z) => w.hAt(x, z), roadY = (x, z) => w.roadY(x, z); // w is refilled when another version of the campus is shown
-  const deckAt = (x, z) => w.deck.size ? w.deck.get(Math.floor(x * 4) + ',' + Math.floor(z * 4)) : undefined, landAt = (x, z) => w.landAt(x, z), loftAt = (x, z, y) => { const l = y !== undefined && w.loft.size ? w.loft.get(Math.floor(x * 4) + ',' + Math.floor(z * 4)) : 0; let b; if (l) for (const h of l) if (h <= y + .62 && !(b > h)) b = h; return b; }, topAt = (x, z, y) => { const h = hAt(x, z), d = deckAt(x, z), l = landAt(x, z), t = d === undefined ? h + l : h ? Math.max(h + l, d) : d, o = loftAt(x, z, y); return o > t ? o : t; }, lowAt = (x, z, y) => { const l = w.loft.size ? w.loft.get(Math.floor(x * 4) + ',' + Math.floor(z * 4)) : 0; return !!l && l.some(h => h > y + .62 && h < y + 1.75); }, wetAt = (x, z) => w.ground[cell(x, z)] === 6 && !hAt(x, z) && deckAt(x, z) === undefined; // deck = steps and platforms measured in photos
+  const deckAt = (x, z) => w.deck.size ? w.deck.get(spot(Math.floor(x * 4), Math.floor(z * 4))) : undefined, landAt = (x, z) => w.landAt(x, z), loftAt = (x, z, y) => { const l = y !== undefined && w.loft.size ? w.loft.get(spot(Math.floor(x * 4), Math.floor(z * 4))) : 0; let b; if (l) for (const h of l) if (h <= y + .62 && !(b > h)) b = h; return b; }, topAt = (x, z, y) => { const h = hAt(x, z), d = deckAt(x, z), l = landAt(x, z), t = d === undefined ? h + l : h ? Math.max(h + l, d) : d, o = loftAt(x, z, y); return o > t ? o : t; }, lowAt = (x, z, y) => { const l = w.loft.size ? w.loft.get(spot(Math.floor(x * 4), Math.floor(z * 4))) : 0; return !!l && l.some(h => h > y + .62 && h < y + 1.75); }, wetAt = (x, z) => w.ground[cell(x, z)] === 6 && !hAt(x, z) && deckAt(x, z) === undefined; // deck = steps and platforms measured in photos
 
   await say(.55, '计算影子要用的数据');
   const colourOf = m => { const id = m & 63; if (id < 12) return WALLC[id]; if (id >= 16 && id < 26) return ROOFC[id - 16]; if (id === M.PARAPET) return 0xb8b0a1; if (id === M.TRIM || id === M.RGB || id >= M.BRICK && id !== M.OPEN && id !== M.TEXT) return m >>> 8; if (id === M.OPEN) return 0x5a6d7c; return id === M.LINE ? 0xe5e3dc : 0x888888; };
@@ -35,38 +35,43 @@ async function main() {
     const t = tex(null, sc.width, sc.height, 'rgba8unorm', 4); device.queue.copyExternalImageToTexture({ source: sc }, { texture: t }, [sc.width, sc.height]); return t;
   };
   // everything on the graphics card that belongs to one version of the campus
-  const upload = q => {
-    const sign = letters(q), sb = sceneBounds(q, TREE, colourOf), bvh = buildBVH(sb.bounds, sb.count), own = q.ownGround ? tex(q.fine, W * q.K, H * q.K, 'r8uint', 1) : null; if (!own && !baseClass) baseClass = tex(q.fine, W * q.K, H * q.K, 'r8uint', 1); const canopy = tex(q.canopy, W, H, 'r8unorm', 1), g = { nodeBuffer: buf(new Uint8Array(bvh.nodes, 0, bvh.count * 32), BU.STORAGE), triBuffer: buf(sb.tris, BU.STORAGE), triIdBuffer: buf(bvh.ids, BU.STORAGE), vertexBuffer: buf(q.vertices, BU.VERTEX), indexBuffer: buf(q.index, BU.INDEX), treeBuffer: buf(q.trees, BU.STORAGE) }, own2 = [own, canopy, sign, ...Object.values(g)];
+  const upload = async q => {
+    const sign = letters(q), sb = sceneBounds(q, TREE, colourOf); let bvh; try { bvh = await buildTree(sb.bounds, sb.count); } catch (e) { console.warn('no helpers', e); const again = sceneBounds(q, TREE, colourOf); bvh = buildBVH(again.bounds, again.count); } const own = q.ownGround ? tex(q.fine, W * q.K, H * q.K, 'r8uint', 1) : null; if (!own && !baseClass) baseClass = tex(q.fine, W * q.K, H * q.K, 'r8uint', 1); const canopy = tex(q.canopy, W, H, 'r8unorm', 1), g = { nodeBuffer: buf(new Uint8Array(bvh.nodes, 0, bvh.count * 32), BU.STORAGE), triBuffer: buf(sb.tris, BU.STORAGE), triIdBuffer: buf(bvh.ids, BU.STORAGE), vertexBuffer: buf(q.vertices, BU.VERTEX), indexBuffer: buf(q.index, BU.INDEX), treeBuffer: buf(q.trees, BU.STORAGE) }, own2 = [own, canopy, sign, ...Object.values(g)];
     const st = new Float32Array(4096); q.styles.forEach((s, i) => st.set(s.data, i * 16)); return { ...g, triCount: sb.triCount, classView: (own || baseClass).createView(), canopyView: canopy.createView(), signView: sign.createView(), st, drop: () => own2.forEach(b => b?.destroy()) };
   };
-  let G = upload(w); await say(.8, '送进显卡');
+  const wait = upload(w); wait.catch(() => { }); await say(.7, '捏出每一种树');
   // tree shapes
   const parts = [], treeMeshes = []; let vn = 0, inn = 0; for (const make of [treeMesh, bareMesh]) for (let k = 0; k < 6; k++) for (let v = 0; v < 4; v++) for (let l = 0; l < 3; l++) { const m = (v < TREE[k].variants || (k === 3 || k === 0) && v === 3) && (make === treeMesh || k < 5 && k !== 3) ? make(k, v, l) : null; treeMeshes.push(m ? { base: vn, first: inn, count: m.index.length } : null); if (m) { parts.push(m); vn += m.vertices.length / 20; inn += m.index.length; } }
   const lv = new Uint8Array(vn * 20), li = new Uint32Array(inn); { let a = 0, b = 0; for (const p of parts) { lv.set(p.vertices, a); li.set(p.index, b); a += p.vertices.length; b += p.index.length; } }
   const cl = new Float32Array(24 * 8 * 8); for (let k = 0; k < 6; k++) for (let v = 0; v < (k === 3 || k === 0 ? 4 : TREE[k].variants); v++) clumps(k, v).forEach((c, i) => cl.set([c[0], c[1], c[2], c[3], c[4]], ((k * 4 + v) * 8 + i) * 8));
-  const worldData = new Float32Array(400), worldBuffer = device.createBuffer({ size: (400 + 4096) * 4, usage: BU.UNIFORM | BU.COPY_DST }), folkData = new Float32Array(128), folkBuffer = buf(folkData, BU.UNIFORM), lightData = new Float32Array(512), lightBuffer = buf(lightData, BU.UNIFORM), sky = createSky(device, 'rgba8unorm');
-  const clouds = createClouds(device, touch ? 1024 : 2048);
+  const worldData = new Float32Array(400), worldBuffer = device.createBuffer({ size: (400 + 4096) * 4, usage: BU.UNIFORM | BU.COPY_DST }), folkData = new Float32Array(128), folkBuffer = buf(folkData, BU.UNIFORM), lightData = new Float32Array(512), lightBuffer = buf(lightData, BU.UNIFORM), sky = createSky(device), snow = createSnow(device); let clouds = null;
   const MOVE = 2600, moverF = new Float32Array(MOVE * 10), moverU = new Uint32Array(moverF.buffer), movers = { buffer: buf(moverF, BU.VERTEX), count: 0 };
-  await say(.86, '准备画面');
-  let probe = +store('probe2') || (touch ? 512 : 768), splat = null; const godrays = createGodRays(device), post = createPostProcess(device, format);
-  const makeSplat = async size => { const s = createSplat({ device, get folk() { return folks; }, pipes: await pipes, world: w, ...G, probe: size, lod: [size / 384 * 20, size / 384 * 70], leafVertexBuffer: leafV, leafIndexBuffer: leafI, treeMeshes, clumpBuffer, worldBuffer, folkBuffer, lightBuffer, skyBuffer: sky.skyBuffer, clouds, sceneBuffer: sky.sceneBuffer, movers }); device.queue.writeBuffer(worldBuffer, 1600, G.st); splat?.destroy(); splat = s; probe = size; renderH = 0; };
+  // picture quality: name, points per cube face, smooth mode (for slow graphics cards: the scene is refreshed bit by bit, see splat.ts)
+  const LEVELS = [['省电', 384, true], ['流畅', 512, true], ['标准', 768, false], ['精细', 1024, false]], picked = store('level'); let level = picked !== null && LEVELS[+picked] ? +picked : EDIT ? 2 : -1, chosen = level >= 0, probe = chosen ? LEVELS[level][1] : 512, smooth = chosen && LEVELS[level][2], splat = null;
+  const makeSplat = async (size, sm = smooth) => { smooth = sm; const cp = await cloudPipes, cw = touch || sm ? 1024 : 2048; if (!clouds || clouds.size[0] !== cw) { const o = clouds; clouds = createClouds(device, cp, cw); if (o) device.queue.onSubmittedWorkDone().then(() => o.drop()); } const s = createSplat({ device, smooth, get folk() { return folks; }, pipes: await pipes, world: w, ...G, probe: size, lod: [size / 384 * 20, size / 384 * 70], leafVertexBuffer: leafV, leafIndexBuffer: leafI, treeMeshes, clumpBuffer, worldBuffer, folkBuffer, lightBuffer, skyBuffer: sky.skyBuffer, clouds, sceneBuffer: sky.sceneBuffer, movers, snow }); device.queue.writeBuffer(worldBuffer, 1600, G.st); splat?.destroy(); splat = s; probe = size; renderH = 0; };
   const leafV = buf(lv, BU.VERTEX), leafI = buf(li, BU.INDEX), clumpBuffer = buf(cl, BU.STORAGE); let renderW = 0, renderH = 0, proj, FOV = 60, lens = 60, air = false, T = {}, far = 1500;
-  await makeSplat(probe);
+  await say(.8, '送进显卡'); let G = await wait; await say(.86, '准备画面'); await makeSplat(probe);
 
   // ------------------------------------------------------------------ picture size: 2.5 screen points per texel of the cube, as in the original
   function resize() {
-    const dpr = devicePixelRatio || 1, cw = canvas.clientWidth || 1, ch = canvas.clientHeight || 1, X = Math.max(1, Math.floor(cw * dpr)), Y = Math.max(1, Math.floor(ch * dpr)); if (canvas.width !== X || canvas.height !== Y) { canvas.width = X; canvas.height = Y; }
+    const dpr = devicePixelRatio || 1, cw = canvas.clientWidth || 1, ch = canvas.clientHeight || 1, less = smooth ? Math.min(1, 2.5 * probe * Math.tan(30 * D2R) / (ch * dpr)) : 1, X = Math.max(1, Math.floor(cw * dpr * less)), Y = Math.max(1, Math.floor(ch * dpr * less)); canvas.style.imageRendering = less < 1 ? 'pixelated' : ''; if (canvas.width !== X || canvas.height !== Y) { canvas.width = X; canvas.height = Y; post.setZoom(1 / less); }
     const fov = EDIT && mode ? lens : mode && ch > cw ? 74 : 60, h = Math.ceil(2.5 * probe * Math.tan(30 * D2R)), wd = Math.max(8, Math.ceil(h * cw / ch)); if (wd === renderW && h === renderH && fov === FOV) return; if (fov !== FOV) panels = null; const rs = wd !== renderW || h !== renderH; FOV = fov; renderW = wd; renderH = h;
     if (rs) { for (const k in T) T[k].destroy?.(); T = {}; const mk = f => device.createTexture({ size: [wd, h], format: f, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }); T.depth = mk('depth32float'); T.color = mk('rgba8unorm'); T.rays = mk('rgba8unorm'); T.dv = T.depth.createView(); T.cv = T.color.createView(); T.rv = T.rays.createView(); godrays.resize(wd, h); post.resize(wd, h); }
   }
 
   // ------------------------------------------------------------------ season and time
-  let season = 1, hour = 15, running = !calm, redraw = true, cut = true, night = 0, lastSun = [0, 0, 0], time = 0;
+  let season = 1, hour = 15, running = !calm, redraw = true, relight = false, cut = true, night = 0, lastSun = [0, 0, 0], time = 0;
   const DECL = [8, 21, -4, -23], START = [16.3, 17.2, 16.2, 14.6], PHI = C.lat0 * D2R;
+  // Thick snow: the programs for it are made the first time winter is chosen; until then the snow is thin. Then it grows to its height, and after a jump to another place it grows there again
+  let snowing = false, snowNext = 0; async function bigSnow() { try { snow.start(w, smooth); if (snow.pipes || snowing) return; snowing = true; const b = document.querySelectorAll('#seasons button')[3]; b.textContent = '冬 …'; b.title = '雪正在落下'; snow.pipes = await prepareScene(device, campusSize, await pipes, true); cut = true; } catch (e) { console.warn('thin snow only', e); } snowing = false; const b = document.querySelectorAll('#seasons button')[3]; b.textContent = '冬'; b.title = ''; }
+  function snowfall(dt) {
+    if (season !== 3 || !snow.on) return; worldData[4] = 2; if (cam.y < 60 + landAt(cam.x, cam.z)) { if (snow.choose(cam.x, cam.z)) { redraw = true; snowNext = snow.grow; } }
+    if (snow.grow < 1 && snow.cur.foot) { snowNext = Math.min(1, snowNext + dt / 1.3); if (snowNext - snow.grow >= (smooth ? .24 : .07) || snowNext === 1) { snow.raise(calm ? 1 : snowNext); redraw = true; } }
+  }
   function setSeason(s, keepHour) {
     season = s; root.dataset.season = SEASON[s]; document.querySelectorAll('#seasons button').forEach((b, i) => b.setAttribute('aria-pressed', i === s)); if (!keepHour) hour = START[s];
     GROUND.slice(0, 24).forEach((g, i) => g[s].forEach((c, k) => worldData.set(rgbOf(c), 112 + (i * 3 + k) * 4))); LEAF.forEach((l, i) => l[s].forEach((c, k) => worldData.set(rgbOf(c), 16 + (i * 4 + k) * 4)));
-    worldData.set([1, s === 3 ? 1 : 0], 4 - 0); worldData[4] = s === 3 ? 1 : 0; worldData[6] = s; worldData.set(s === 3 ? [.09, .5, .34, 1] : s === 0 ? [.34, .5, .5, 0] : [.42, .5, .55, 0], 8); redraw = true; store('season', s); drawMap(); dress(s);
+    worldData[4] = s === 3 ? 1 : 0; if (s === 3) bigSnow(); else snow.stop(); worldData[6] = s; worldData.set(s === 3 ? [.09, .5, .34, 1] : s === 0 ? [.34, .5, .5, 0] : [.42, .5, .55, 0], 8); redraw = true; store('season', s); drawMap(); dress(s);
   }
   function sunNow() { // real sun path at 40.5 degrees north; Beijing time runs 33 minutes ahead of the sun here
     const h = (hour - 12.55) * 15 * D2R, d = DECL[season] * D2R, el = Math.asin(Math.sin(PHI) * Math.sin(d) + Math.cos(PHI) * Math.cos(d) * Math.cos(h)), az = Math.atan2(Math.sin(h), Math.cos(h) * Math.sin(PHI) - Math.tan(d) * Math.cos(PHI)) / D2R + 180; return [180 - (az + C.rot), el / D2R];
@@ -107,9 +112,9 @@ async function main() {
     const near = [], show = []; people.forEach((p, i) => {
       let x, z, yaw; if (p.still) ({ x, z, yaw } = p); else if (p.jog) { const [ox, oz, rx, rz] = i % 2 ? [280.5, 6, 38, 78] : [65, 236, 38, 78]; p.t += p.sp * dt / 390; const a = p.t * 6.283; x = ox + Math.cos(a) * (rx + p.lane * .4); z = oz + Math.sin(a) * (rz + p.lane * .4); yaw = Math.atan2(-Math.sin(a) * rx, Math.cos(a) * rz); }
       else { const [a, b, c, d] = p.r, L = Math.hypot(c - a, d - b); p.t += p.dir * p.sp * dt / L; if (p.t > 1 || p.t < 0) { p.dir *= -1; p.t = clamp(p.t, 0, 1); } const nx = -(d - b) / L, ny = (c - a) / L; x = a + (c - a) * p.t + nx * p.off; z = -(b + (d - b) * p.t + ny * p.off); yaw = Math.atan2((c - a) * p.dir, -(d - b) * p.dir); }
-      p.x = x; p.z = z; const F = FO.chars[p.m], k = p.h / F.h, clip = p.still ? 2 : p.jog ? 1 : 0; p.ph += p.still ? dt / F.dur[2] * .8 : p.sp * dt / (F.stride[clip] * k); const D = Math.max(Math.abs(x - cx), Math.abs(z - cz)); if (D > 260 || (D < (EDIT ? 1.6 : .45) && mode) || (night > .5 && i % 3)) return; const y0 = footY(x, z); if (D < 70) near.push([D, x, z, y0 + p.h, .2 + p.puff * 2]); show.push([D, p, x, y0, z, yaw, k, clip, i]);
+      p.x = x; p.z = z; const F = FO.chars[p.m], k = p.h / F.h, clip = p.still ? 2 : p.jog ? 1 : 0; p.ph += p.still ? dt / F.dur[2] * .8 : p.sp * dt / (F.stride[clip] * k); const D = Math.max(Math.abs(x - cx), Math.abs(z - cz)); if (D > 260 || (D < (EDIT ? 1.6 : .45) && mode) || (night > .5 && i % 3)) return; const g0 = footY(x, z), y0 = g0 + (season === 3 ? snow.lift(x, z, g0) : 0); if (D < 70) near.push([D, x, z, y0 + p.h, .2 + p.puff * 2]); show.push([D, p, x, y0, z, yaw, k, clip, i]);
     });
-    show.sort((a, b) => a[0] - b[0]); show.length = Math.min(show.length, FMAX); const by = new Map(); for (const s of show) { const l = s[0] < 16 * probe / 768 ? 0 : s[0] < 45 * probe / 768 ? 1 : 2, key = s[1].m * 3 + l; for (const q of s[1].pack && s[0] < 120 ? [key, l] : [key]) { if (!by.has(q)) by.set(q, []); by.get(q).push(s); } }
+    show.sort((a, b) => a[0] - b[0]); show.length = Math.min(show.length, smooth ? 45 : FMAX); const by = new Map(); for (const s of show) { const l = s[0] < 16 * probe / 768 ? 0 : s[0] < 45 * probe / 768 ? 1 : 2, key = s[1].m * 3 + l; for (const q of s[1].pack && s[0] < 120 ? [key, l] : [key]) { if (!by.has(q)) by.set(q, []); by.get(q).push(s); } }
     let n = 0; folks.draws = []; for (const [key, L] of by) { const F = FO.chars[Math.floor(key / 3)]; folks.draws.push([F.lods[key % 3], n, L.length]); for (const [, p, x, y, z, yaw, k, clip, i] of L) { const o = n++ * 28, N = FO.clips[clip], f = ((p.ph % 1) + 1) % 1 * N, a = Math.floor(f) % N, b0 = FO.chars[p.m].sk * FRAMES + CLIP0[clip]; folkI.set([x, y, z, yaw, k, p.puff, i + 1, 0, b0 + a, b0 + (a + 1) % N, f - Math.floor(f), 0], o); folkU.set(p.c, o + 12); } } if (n) device.queue.writeBuffer(folks.instances, 0, folkI, 0, n * 28);
     near.sort((a, b) => a[0] - b[0]); const m = Math.min(24, near.length); for (let i = 0; i < m; i++) folkData.set(near[i].slice(1), i * 4); return m;
   }
@@ -134,6 +139,7 @@ async function main() {
     me.x = clamp(me.x + (-Math.sin(me.yaw) * f + Math.cos(me.yaw) * s) * v, U0 + 2, U0 + W - 2); me.z = clamp(me.z + (-Math.cos(me.yaw) * f - Math.sin(me.yaw) * s) * v, -V1 + 2, -V1 + H - 2); me.y = clamp(me.y + h * v * .7, .3 - EYE + landAt(me.x, me.z), 260); me.vy = 0; Object.assign(cam, { x: me.x, y: me.y + EYE, z: me.z, yaw: me.yaw, pitch: me.pitch });
   }
   function setAir(on) { air = on; if (!on && mode) { if (blocked(me.x, me.z, footY(me.x, me.z, me.y))) [me.x, me.z] = free(me.x, me.z); me.y = footY(me.x, me.z, me.y); me.vy = 0; } root.toggleAttribute('data-air', on); $('fly').setAttribute('aria-pressed', on); }
+  let rise = 0; // the walker stands on the snow
   function walk(dt) {
     if (air) return glide(dt);
     let f = (key.KeyW || key.ArrowUp ? 1 : 0) - (key.KeyS || key.ArrowDown ? 1 : 0) - joy.y, s = (key.KeyD || key.ArrowRight ? 1 : 0) - (key.KeyA || key.ArrowLeft ? 1 : 0) + joy.x; const L = Math.hypot(f, s), run = key.ShiftLeft || key.ShiftRight || joyRun, v = SPEED[bike ? 2 : run ? 1 : 0] * Math.min(1, L); if (L > .05) { f /= L; s /= L; } else f = s = 0;
@@ -141,7 +147,7 @@ async function main() {
     if (stuck && topAt(me.x, me.z, me.y) > me.y + .62) [me.x, me.z] = free(me.x, me.z);
     for (let i = 0, k = Math.max(1, Math.ceil(v * dt / .22)); i < k; i++) { if (stuck || !blocked(me.x + dx / k, me.z, me.y)) me.x += dx / k; if (stuck || !blocked(me.x, me.z + dz / k, me.y)) me.z += dz / k; } // small steps, so that nothing is jumped through at high speed
     const g = footY(me.x, me.z, me.y); if (me.y > g + .16 || me.vy > 0) { me.vy -= 9.8 * dt; me.y += me.vy * dt; if (me.y < g) { me.y = g; me.vy = 0; } } else { me.y += (g - me.y) * Math.min(1, dt * 12); me.vy = 0; }
-    bob += v * dt; const b = calm || bike || v < .1 ? 0 : Math.sin(bob * (run ? 1.3 : 2.4)) * .022; cam.x = me.x; cam.y = me.y + EYE + (bike ? .12 : 0) + b; cam.z = me.z; cam.yaw = me.yaw; cam.pitch = me.pitch; return v;
+    rise += ((season === 3 ? snow.lift(me.x, me.z, me.y) : 0) - rise) * Math.min(1, dt * 7); bob += v * dt; const b = calm || bike || v < .1 ? 0 : Math.sin(bob * (run ? 1.3 : 2.4)) * .022; cam.x = me.x; cam.y = me.y + EYE + rise + (bike ? .12 : 0) + b; cam.z = me.z; cam.yaw = me.yaw; cam.pitch = me.pitch; return v;
   }
   const birdPose = () => { const c = Math.cos(bird.pitch) * bird.d; return { x: bird.x + Math.sin(bird.yaw) * c, y: Math.sin(bird.pitch) * bird.d + 2, z: bird.z + Math.cos(bird.yaw) * c, yaw: bird.yaw, pitch: -bird.pitch }; };
   function setMode(m, fast) { if (m === mode && !fast) return; if (!m) setAir(false); const from = { ...cam }; mode = m; if (!m) { bird.x = me.x; bird.z = me.z; bird.d = Math.min(bird.d, 340); bird.yaw = me.yaw; bird.pitch = .7; document.exitPointerLock?.(); } fly = fast || calm ? null : { t: 0, from }; cut = !!(fast || calm) || cut; $('go').textContent = m ? '俯瞰' : '第一人称'; root.dataset.mode = m ? 'walk' : 'sky'; Object.keys(key).forEach(k => key[k] = 0); }
@@ -191,7 +197,11 @@ async function main() {
   $('go').addEventListener('click', () => enter(1 - mode)); $('start').addEventListener('click', () => { teleport(-135.5, 140.6, -.85); me.pitch = .04; cut = false; enter(1); }); $('peek').addEventListener('click', () => { $('intro').hidden = true; root.dataset.started = 1; canvas.focus(); });
   $('fly').addEventListener('click', () => { if (!mode) enter(1); setAir(!air); canvas.focus(); }); $('fly').hidden = !EDIT; if (EDIT) { root.dataset.edit = 1; $('intro').hidden = true; }
   $('bike').addEventListener('click', ride); $('mapb').addEventListener('click', bigMap); $('name').addEventListener('click', () => { names = !names; $('name').setAttribute('aria-pressed', names); store('names', names ? 1 : 0); }); $('name').setAttribute('aria-pressed', names);
-  const SIZES = [[512, '粗'], [768, '中'], [1024, '细']], showPx = () => $('px').textContent = '颗粒 ' + (SIZES.find(s => s[0] === probe) || SIZES[1])[1]; let busy = false; $('px').addEventListener('click', async () => { if (busy) return; busy = true; const i = SIZES.findIndex(s => s[0] === probe); await setProbe(SIZES[(i + 1) % 3][0]); store('probe2', probe); busy = false; }); const setProbe = async s => { await makeSplat(s); cut = true; resize(); showPx(); }; showPx();
+  const showPx = () => $('px').textContent = '画面 ' + (LEVELS.find(l => l[1] === probe && l[2] === smooth) || ['自定'])[0]; let busy = false; const setProbe = async (s, sm = smooth) => { await makeSplat(s, sm); if (season === 3) bigSnow(); cut = true; resize(); showPx(); }, setLevel = async i => { if (busy) return; busy = true; level = i; await setProbe(LEVELS[i][1], LEVELS[i][2]); busy = false; };
+  $('px').addEventListener('click', async () => { if (busy) return; chosen = true; await setLevel((level + 1) % LEVELS.length); store('level', level); }); showPx();
+  // how fast is this graphics card? some pictures are drawn as fast as it can, then the quality is chosen; later only down, and only if the person has not chosen
+  const CARD = [50, 190]; // ms per complete picture at 512 points: above the first number smooth, above the second the smallest
+  async function tryCard() { const t = async () => { const a = performance.now(); cut = redraw = true; draw(1 / 60); await device.queue.onSubmittedWorkDone(); return performance.now() - a; }; const first = await t(); if (first > 2500) return first; await t(); const l = []; for (const a = performance.now(); l.length < 10 && performance.now() - a < 1500;) l.push(await t()); l.sort((a, b) => a - b); return l[l.length >> 1]; }
   const slider = $('slider'); let dragging = false; slider.addEventListener('input', () => { hour = slider.value / 60; }); slider.addEventListener('pointerdown', () => dragging = true); for (const e of ['pointerup', 'pointercancel', 'change', 'blur']) slider.addEventListener(e, () => dragging = false);
   function pause() { running = !running; $('run').setAttribute('aria-pressed', running); $('run').textContent = running ? '停' : '走'; $('run').title = running ? '让时间停住' : '让时间走动'; } $('run').addEventListener('click', pause); running = !running; pause();
   const clock = () => { const h = Math.floor(hour) % 24, m = Math.floor(hour % 1 * 60); $('clock').textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`; if (!dragging) slider.value = Math.round(hour * 60); };
@@ -199,8 +209,8 @@ async function main() {
   // ------------------------------------------------------------------ one picture
   const cw = new Float32Array(16), lampAt = () => w.lights; let last = performance.now(), n = 0, quality = 1, fpsN = 0, fpsT = last;
   function draw(dt) {
-    time += dt; const [az, el] = sunNow(), out = sampleGradient(el), ld = lightDirection(az, el), sd = [-ld[0], -ld[1], -ld[2]], sf = shadowFade(el), nt = clamp((3 - el) / 7, 0, 1);
-    if (Math.hypot(sd[0] - lastSun[0], sd[1] - lastSun[1], sd[2] - lastSun[2]) > .012 || Math.abs(nt - night) > .03 || (nt === 0) !== (night === 0)) { redraw = true; lastSun = sd; night = nt; }
+    snowfall(dt); time += dt; const [az, el] = sunNow(), out = sampleGradient(el), ld = lightDirection(az, el), sd = [-ld[0], -ld[1], -ld[2]], sf = shadowFade(el), nt = clamp((3 - el) / 7, 0, 1);
+    if (Math.abs(nt - night) > .03 || (nt === 0) !== (night === 0)) { redraw = true; lastSun = sd; night = nt; } else if (Math.hypot(sd[0] - lastSun[0], sd[1] - lastSun[1], sd[2] - lastSun[2]) > .012) { relight = true; lastSun = sd; }
     const high = clamp((cam.y - 60) / 300, 0, 1); out.hazeDensity *= .3 - .22 * high; const step = cam.y < 45 ? 1 : cam.y < 120 ? 4 : cam.y < 320 ? 12 : 30; far = cam.y < 60 ? 1700 : 5200;
     const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch), cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), f = [-sy * cp, sp, -cy * cp]; proj = perspective(FOV, renderW / renderH, NEAR, far); vp = multiply(proj, lookAt(cam.x, cam.y, cam.z, cam.x + f[0], cam.y + f[1], cam.z + f[2], 0, 1, 0));
     cw.set([cy, 0, -sy, 0, sp * sy, cp, sp * cy, 0, sy * cp, -sp, cy * cp, 0, cam.x, cam.y, cam.z, 1]); const sun = [out.sunColor.r, out.sunColor.g, out.sunColor.b].map(v => v * out.sunIntensity), day = clamp((el - 2) / 12, 0, 1), amb = [out.ambientColor.r, out.ambientColor.g, out.ambientColor.b].map(v => v * out.ambientIntensity);
@@ -212,8 +222,8 @@ async function main() {
     const enc = device.createCommandEncoder(); {
       const v = q => [q.r, q.g, q.b], mix = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t), dusk = clamp(-el / 5, 0, 1), lit0 = v(out.cloudsColor), lit = lit0.map(x => x * (1 + .36 * clamp((el + 4) / 12, 0, 1))), both = mix(v(out.zenith), v(out.horizon), .32 + .28 * clamp((el - 3) / 14, 0, 1)), drift = calm ? 0 : time;
       clouds.encode(enc, { sun: sd, cover: [.41, .42, .33, .39][season], lit, high: mix(mix(both, lit0, .46), lit0.map(x => x * .92), dusk), low: mix(mix(both, lit0, .22).map(x => x * .92), lit0.map(x => x * .72), dusk), far: mix(v(out.horizon), v(out.hazeColor), .3), air: 26, wind: [drift * .012, drift * .005], thin: [.9, .8, 1, .9][season] }); }
-    splat.encode(enc, { cameraPos: [cam.x, cam.y, cam.z], sunDir: sd, sunColor: sun, ambient: amb, shadowFade: sf, pointLightCount: nl, time: performance.now() / 1000, far, step, cut, redraw, bare: season === 3, people: folk, quality }, T.cv, T.dv, vp); redraw = cut = false;
-    const q = sd.map(v => v * 1000), cwv = vp[3] * q[0] + vp[7] * q[1] + vp[11] * q[2] + vp[15], nx = (vp[0] * q[0] + vp[4] * q[1] + vp[8] * q[2] + vp[12]) / cwv, ny = (vp[1] * q[0] + vp[5] * q[1] + vp[9] * q[2] + vp[13]) / cwv, e = clamp((Math.max(Math.abs(nx), Math.abs(ny)) - .6) / .6, 0, 1); godrays.encode(enc, T.cv, T.dv, T.rv, { u: nx * .5 + .5, v: .5 - ny * .5, visibility: cwv > 0 ? 1 - e * e * (3 - 2 * e) : 0 });
+    splat.encode(enc, { cameraPos: [cam.x, cam.y, cam.z], sunDir: sd, sunColor: sun, ambient: amb, shadowFade: sf, pointLightCount: nl, time: performance.now() / 1000, far, step, cut, redraw, relight, dt, bare: season === 3, people: folk, folk: folkData, quality }, T.cv, T.dv, vp); redraw = relight = cut = false;
+    const q = sd.map(v => v * 1000), cwv = vp[3] * q[0] + vp[7] * q[1] + vp[11] * q[2] + vp[15], nx = (vp[0] * q[0] + vp[4] * q[1] + vp[8] * q[2] + vp[12]) / cwv, ny = (vp[1] * q[0] + vp[5] * q[1] + vp[9] * q[2] + vp[13]) / cwv, e = clamp((Math.max(Math.abs(nx), Math.abs(ny)) - .6) / .6, 0, 1); godrays.encode(enc, T.cv, T.dv, T.rv, { u: nx * .5 + .5, v: .5 - ny * .5, visibility: cwv > 0 ? 1 - e * e * (3 - 2 * e) : 0, samples: smooth ? 12 : 32 });
     post.encode(enc, T.rv, ctx.getCurrentTexture().createView()); device.queue.submit([enc.finish()]);
   }
   function move(dt) {
@@ -223,25 +233,32 @@ async function main() {
     }
     if (fly) { fly.t = Math.min(1, fly.t + dt / 1.6); const e = fly.t * fly.t * (3 - 2 * fly.t), a = fly.from; let dy = cam.yaw - a.yaw; dy -= Math.round(dy / 6.28318) * 6.28318; for (const k of ['x', 'y', 'z', 'pitch']) cam[k] = a[k] + (cam[k] - a[k]) * e; cam.yaw = a.yaw + dy * e; if (fly.t >= 1) fly = null; }
   }
+  // smooth mode: as many faces per picture as the card manages; too slow for some seconds: one quality lower
+  let gaps = [], rest = 0, slow = 0, best = 1000 / 60; function pace(ms) {
+    if (ms > 400) { gaps = []; return; } gaps.push(ms); if (gaps.length < 24) return; const l = gaps.sort((a, b) => a - b), mid = l[12], high = l[20]; gaps = []; best = Math.max(6, Math.min(best, l[2]));
+    if (smooth) { const q = splat.smooth; q.step = mid > 28 ? 2.4 : 1.6; if (high > best * 1.6) { if (q.budget > 1) { q.budget = Math.max(1, q.budget * .7); rest = 12; } } else if (rest > 0) rest--; else q.budget = Math.min(5, q.budget + .25); }
+    if (!chosen && !busy && level > 0 && !document.hidden) { slow = mid > (smooth ? 50 : 34) ? slow + mid * 24 : 0; if (slow > 5000) { slow = 0; setLevel(level - 1); } }
+  }
   function frame(now) {
-    if (dead || hold) return; const dt = clamp((now - last) / 1000, 0, .05); last = now; n++; fpsN++; if (now - fpsT > 700) { $('fps').textContent = Math.round(fpsN * 1000 / (now - fpsT)) + ' fps'; fpsN = 0; fpsT = now; }
+    if (dead || hold) return; pace(now - last); const dt = clamp((now - last) / 1000, 0, .05); last = now; n++; fpsN++; if (now - fpsT > 700) { $('fps').textContent = Math.round(fpsN * 1000 / (now - fpsT)) + ' fps'; fpsN = 0; fpsT = now; }
     if (running && !dragging) hour = (hour + dt * .05) % 24; if (n % 12 === 0 || dragging) clock(); resize(); move(dt); draw(dt); if (n % 2 === 0) place(n); if (n % 10 === 0) { pin(); where(); } requestAnimationFrame(frame);
   }
   // another version of the campus in the same page: versions already seen stay ready, so that before and after can be compared at once
   let shown = window.FIXES_NAME || 'v000', busyW = null; const made = new Map([[shown, { w: { ...w }, G, fixes: window.FIXES }]]);
   async function useFixes(name, fixes) {
     while (busyW) await busyW; if (name === shown) return; let done; busyW = new Promise(r => done = r); try {
-      if (!made.has(name)) { const q = await loadWorld(null, fixes || []); made.set(name, { w: q, G: upload(q), fixes }); }
-      const v = made.get(name); made.delete(name); made.set(name, v); Object.assign(w, v.w); G = v.G; unsure(v.fixes); await makeSplat(probe); shown = name; for (const [k, o] of made) if (made.size > 3 && k !== name) { made.delete(k); await device.queue.onSubmittedWorkDone(); o.G.drop(); } resize(); cut = redraw = true; drawMap();
+      if (!made.has(name)) { const q = await loadWorld(null, fixes || []); made.set(name, { w: q, G: await upload(q), fixes }); }
+      const v = made.get(name); made.delete(name); made.set(name, v); Object.assign(w, v.w); G = v.G; unsure(v.fixes); await makeSplat(probe); snow.stop(); if (season === 3) bigSnow(); shown = name; for (const [k, o] of made) if (made.size > 3 && k !== name) { made.delete(k); await device.queue.onSubmittedWorkDone(); o.G.drop(); } resize(); cut = redraw = true; drawMap();
     } finally { busyW = null; done(); }
   }
   let hold = false; const hot = window.claude?.hot, boot = d => { setSeason(d.season ?? (SEASON.indexOf(location.hash.slice(1)) + 1 || 2) - 1); if (d.hour !== undefined) hour = d.hour; if (d.me) { Object.assign(me, d.me); Object.assign(bird, d.bird); if (d.started) { $('intro').hidden = true; root.dataset.started = 1; } } setMode(d.mode ? 1 : 0, true); };
   hot?.snapshot?.(() => ({ season, hour, mode, me: { ...me }, bird: { ...bird }, started: $('intro').hidden })); hot?.ready ? hot.ready(d => boot(d || {})) : boot(hot?.data ?? {}); if (!root.dataset.season) boot({});
-  resize(); clock(); move(0); draw(0); await device.queue.onSubmittedWorkDone(); await say(1, '好了'); $('load').hidden = true; requestAnimationFrame(t => { last = t; frame(t); });
+  resize(); clock(); move(0); draw(0); await device.queue.onSubmittedWorkDone();
+  let cardMs = 0; if (level < 0) { await say(.96, '看看这台电脑有多快'); cardMs = await tryCard(); level = cardMs > CARD[1] ? 0 : cardMs > CARD[0] ? 1 : 2; await setProbe(LEVELS[level][1], LEVELS[level][2]); move(0); draw(0); await device.queue.onSubmittedWorkDone(); } await say(1, '好了'); $('load').hidden = true; requestAnimationFrame(t => { last = t; frame(t); });
   const pose = () => ({ u: +cam.x.toFixed(3), v: +(-cam.z).toFixed(3), y: +cam.y.toFixed(3), yaw: +cam.yaw.toFixed(5), pitch: +cam.pitch.toFixed(5), fov: FOV, mode, air, season, hour: +hour.toFixed(2) });
   const goTo = p => { $('intro').hidden = true; root.dataset.started = 1; if (!mode) setMode(1, true); fly = null; setAir(p.air ?? true); if (p.fov) lens = clamp(p.fov, 8, 110); if (p.season !== undefined && p.season !== season) setSeason(p.season); if (p.hour !== undefined) hour = p.hour; me.x = p.u; me.z = -p.v; me.yaw = p.yaw; me.pitch = p.pitch; me.vy = 0; if (p.air === false) me.y = footY(me.x, me.z, p.y - EYE); else me.y = p.y - EYE; cut = true; };
   const tick = () => new Promise(r => { requestAnimationFrame(r); setTimeout(r, 90); });
-  window.__campus = { marks, pose, goTo, useFixes, get shown() { return shown; }, get styles() { return w.styles.length; }, setAir, set lens(v) { lens = v; }, get lens() { return lens; }, enter,
+  window.__campus = { marks, snow, get level() { return { level, name: LEVELS[level]?.[0], probe, smooth, cardMs, budget: splat.smooth.budget }; }, setLevel, pose, goTo, useFixes, get shown() { return shown; }, get styles() { return w.styles.length; }, setAir, set lens(v) { lens = v; }, get lens() { return lens; }, enter,
     // still picture from an exact camera place: { u, v, y, yaw, pitch, fov, season, hour }
     async shoot(p) { hold = true; running = false; goTo(p); resize(); move(0); for (let i = 0; i < 6; i++) { cut = redraw = true; move(0); draw(1 / 60); await tick(); } await device.queue.onSubmittedWorkDone(); },
     // the picture on screen as a file (read back in the same frame it was drawn)

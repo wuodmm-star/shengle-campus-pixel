@@ -39,6 +39,7 @@ fn vertexMain(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 @fragment
 fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
     let scene = textureSample(srcTexture, srcSampler, input.uv).rgb;
+    if (params.sunVisibility <= 0.0) { return vec4f(scene, 1.0); } // the sun is not in the picture: nothing to add
     let sunUV = params.sunUV;
     let sampleCount = i32(params.samples);
     let delta = (input.uv - sunUV) * params.density / f32(sampleCount);
@@ -75,7 +76,7 @@ export interface GodRays {
         inputView: GPUTextureView,
         depthView: GPUTextureView,
         outputView: GPUTextureView,
-        sun: { u: number; v: number; visibility: number },
+        sun: { u: number; v: number; visibility: number; samples?: number },
     ): void;
     resize(width: number, height: number): void;
     destroy(): void;
@@ -120,7 +121,7 @@ export function createGodRays(device: GPUDevice): GodRays {
             paramData[0] = sun.u;
             paramData[1] = sun.v;
             paramData[2] = 0.2;
-            paramData[3] = 32;
+            paramData[3] = sun.samples || 32;
             paramData[4] = 0.97;
             paramData[5] = 1.0;
             paramData[6] = sun.visibility;

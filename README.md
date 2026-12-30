@@ -4,7 +4,7 @@
 
 ### [⬇ 国内下载（Gitee）](https://gitee.com/aguda-mu/shengle-campus-pixel/releases/download/latest/shengle-campus-pixel.html) · [GitHub 下载](https://github.com/wuodmm-star/shengle-campus-pixel/releases/latest/download/shengle-campus-pixel.html)
 
-两个链接是同一个文件，5.8 MB，下载后双击就能看，不用登录。
+两个链接是同一个文件，5.9 MB，下载后双击就能看，不用登录。
 
 ![秋天傍晚的钟楼](docs/tower.jpg)
 
@@ -12,15 +12,29 @@
 |---|---|
 | ![图书馆](docs/library.jpg) | ![行知楼院子的木桥](docs/bridge.jpg) |
 | ![东操场](docs/field.jpg) | ![北门](docs/gate.jpg) |
-| ![从高处看](docs/bird.jpg) | ![冬天](docs/snow.jpg) |
+| ![从高处看](docs/bird.jpg) | ![冬天，雪地里的车辙](docs/snow.jpg) |
+| ![冬天的师盛湖](docs/lake.jpg) | ![图书馆南门台阶上的雪](docs/steps.jpg) |
 
 ## 怎么打开
 
 1. 下载这个文件：[国内（Gitee）](https://gitee.com/aguda-mu/shengle-campus-pixel/releases/download/latest/shengle-campus-pixel.html) 或 [GitHub](https://github.com/wuodmm-star/shengle-campus-pixel/releases/latest/download/shengle-campus-pixel.html)。
 2. 双击打开。只有这一个文件，不用装东西，也不用联网。
-3. 等 20 秒左右，楼、树和影子都是当场算出来的。
+3. 等 10 秒左右，慢一点的电脑要半分钟。楼、树和影子都是当场算出来的。
 
 请用新版 Edge 或 Chrome 打开。如果提示找不到显卡，在浏览器设置里打开“图形加速”，再打开一次。
+
+### 电脑配置低也能跑
+
+画面分四档。第一次打开时，地图会先试一下这台电脑有多快，自动选一档；走着走着变慢，还会自动降档。也可以自己点右上角的“画面”换。
+
+| 档位 | 适合 | 实测每秒画面数 |
+|---|---|---|
+| 省电 | 老电脑、办公本 | 190～310 |
+| 流畅 | 普通笔记本 | 200～240 |
+| 标准 | 较新的笔记本 | 60～80 |
+| 精细 | 有独立显卡的电脑 | 40～45 |
+
+数字是在一台没用独立显卡的笔记本上测的（AMD 780M，画面 1600×900，不限帧）。很老的电脑没有实测过，按性能推算，“省电”档每秒大约 30 张。
 
 | 操作 | 按键 |
 |---|---|
@@ -33,7 +47,8 @@
 ## 里面有什么
 
 - **照实拍改的楼和院子**：图书馆、行知楼、理工楼、钟楼、北门、群鸿餐厅、宿舍区、体育馆和东操场、师盛湖一带等。每一处都先算出照片是在哪里拍的，量出尺寸，再建成三维模型；没有把照片贴上去。
-- **四季**：树叶、草地、积雪、落叶和天空都会变。
+- **四季**：树叶、草地、落叶和天空都会变。
+- **有厚度的积雪**：雪堆在台阶、石头、屋顶和树枝上，路上有车辙，湖面结冰；人走在雪上，不是一层白颜色。第一次点“冬”要等十几秒，雪才慢慢积起来。
 - **光影**：太阳按真实位置走，影子逐条光线计算；晚上窗户和路灯会亮。
 - **有厚度的云**：低处的团云、中间的薄云、高处的丝状云，会随风飘。
 

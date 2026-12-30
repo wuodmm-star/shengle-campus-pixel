@@ -1,6 +1,7 @@
 // Materials of the campus and the ray tests, in WGSL, for the texel-splatting engine.
 import { WIN, ROAD, WATER } from './world.js';
 import { OKLAB_WGSL } from '../engine/oklab';
+import { NO_SNOW_WGSL, SNOW_WGSL, snowShader as snowOnThings } from './snow.js';
 
 const f = v => (Number.isInteger(v) ? v + '.0' : String(v));
 
@@ -45,7 +46,8 @@ fn gout(c: vec3f, n: vec3f, p: vec3f, kind: u32, emi: f32, eid: u32) -> Gbuf {
     var o: Gbuf; o.albedo = vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0); o.normal = vec4f(octEncode(n), f32(kind) / 255.0, emi); o.radial = (ch - face.near) / (face.far - face.near); o.eid = eid; return o;
 }
 fn texelAt(p: vec3f) -> f32 { let d = abs(p - face.origin); return max(d.x, max(d.y, d.z)) * world.texel; }
-`;
+${NO_SNOW_WGSL}`;
+export const withSnow = code => code.replace(NO_SNOW_WGSL, SNOW_WGSL), snowShader = () => withSnow(snowOnThings(HEAD)); // the same program with thick snow
 
 // ------------------------------------------------------------------ ground
 // the look of the ground, shared by the flat planes and by the slopes
@@ -107,9 +109,9 @@ case 28u: { let n1 = vn(p * 0.55) * 0.6 + vn(p * 1.7) * 0.4; let k = g2 * 0.5 + 
 fn snowOn(c0: u32, p: vec2f) -> f32 { // how much of the ground the snow hides
     if (world.snow <= 0.0) { return 0.0; }
     let n = vn(p * 0.45) * 0.6 + vn(p * 1.9) * 0.28 + h21(floor(p * 16.0)) * 0.12; let shade = canopy(p) * 0.25;
-    var t = 0.0;
+    var t = 0.0; if (deep() > 0.0 && c0 == 6u) { let y = snowAt(p).y; if (y >= 0.0) { return step(0.012, y); } }
     switch (c0) { case 0u, 1u, 14u, 18u, 12u: { t = 0.93 - shade; } case 11u, 13u: { t = 0.72; } case 3u, 7u, 8u, 9u, 10u, 15u: { t = 0.42; } case 4u, 19u, 17u: { t = 0.36; } case 5u, 20u, 21u: { t = 0.46; } case 2u: { t = 0.27; } case 22u: { t = 0.16; } case 6u: { t = 0.5; } default: { t = 0.4; } }
-    return step(n, t * world.snow);
+    return step(n, mix(t * min(world.snow, 1.0), 1.05, deep()));
 }
 fn turf(c: u32, p: vec3f, n: vec3f, tx: f32, fp: f32, k0: u32) -> Gbuf { // colour of everything but water
     var kind = k0; var eid = 1u; var col: vec3f;
@@ -121,6 +123,10 @@ fn turf(c: u32, p: vec3f, n: vec3f, tx: f32, fp: f32, k0: u32) -> Gbuf { // colo
     }
     if (world.season > 1.5 && world.season < 2.5 && ca > 0.0 && c != 6u) { let q = floor(p.xz * 9.0); if (h21(q + 17.0) < ca * select(0.10, 0.34, gh > 0.0)) { let k = h21(q + 5.0); col = mix(vec3f(0.80, 0.60, 0.16), vec3f(0.72, 0.36, 0.13), step(0.6, k)); col = sh(col, (k - 0.5) * 0.12); } }
     if (world.season < 0.5 && ca > 0.0) { let q = floor(p.xz * 11.0); if (h21(q + 29.0) < ca * 0.05) { col = vec3f(0.93, 0.76, 0.82); } }
+    if (deep() > 0.0 && snowOn(c, p.xz) > 0.5) {
+        var g = snowGround(p, n); let air = smoothstep(28.0, 75.0, face.origin.y - p.y); // from the air the roads have to be found again: driven snow is darker, paving a little
+        if (air > 0.0 && c != 6u && gh <= 0.0) { let k = air * select(0.14, 0.62, c == 2u) * (0.75 + 0.5 * vn(p.xz * 0.35)); g.albedo = vec4f(mix(g.albedo.rgb, vec3f(0.55, 0.60, 0.68), k), 1.0); } return g;
+    }
     if (snowOn(c, p.xz) > 0.5) { let g = h21(floor(p.xz * 18.0)); col = sh(vec3f(0.89, 0.925, 0.96), (vn(p.xz * 0.8) - 0.5) * 0.05 + (g - 0.5) * 0.025); if (c == 2u) { col = sh(col, -0.10); } kind |= 5u; eid = 7u; }
     else if (c == 20u) { eid = 20u; }
     return gout(col, n, p, kind, 0.0, eid);
@@ -151,6 +157,10 @@ fn fin(g: Gbuf, p: vec3f) -> GOut { let c = face.viewProj * vec4f(p, 1.0); var o
 @fragment fn fsPlane(in: V) -> GOut {
     var p = in.wp; if (who(p.xz) != u32(in.t + 0.5)) { discard; } let y0 = p.y; let v = normalize(in.wp - face.origin); var c = cls(p.xz); let d = low(c); let tx = texelAt(p); let fp = tx / sqrt(max(abs(v.y), 0.02));
     let up = vec3f(0.0, 1.0, 0.0);
+    if (deep() > 0.0 && v.y < -0.003 && snowAt(p.xz).y >= 0.0) { // thick snow: follow the view ray until it goes into it
+        let N = marches(); let back = min(1.15 / -v.y, 20.0); let under = (d + 0.02) / -v.y; var a = back; var b = 0.0; for (var i = 0; i <= N; i++) { let s = back - (back + under) * f32(i) / f32(N); let q = p - v * s; b = s; if (q.y <= snowTop(q.xz)) { break; } a = s; }
+        if ((p - v * b).y <= snowTop((p - v * b).xz)) { for (var i = 0; i < 6; i++) { let s = (a + b) * 0.5; let q = p - v * s; if (q.y <= snowTop(q.xz)) { b = s; } else { a = s; } } let q = p - v * b; let qc = cls(q.xz); if (qc != 6u || snowOn(6u, q.xz) > 0.5) { return fin(turf(qc, q, up, tx, fp, 0u), q); } }
+    }
     if (d > 0.0 && v.y < 0.0) { // roads and water lie lower than the plane: follow the view ray down, a kerb or bank may be in the way
         let full = v * (d / -v.y); let run = length(full.xz); let n = min(24.0, ceil(run / 0.125)); var hit = 0.0; var last = p;
         if (run < 40.0) { for (var i = 1.0; i <= n; i += 1.0) { let q = p + full * (i / n); if (cls(q.xz) != c) { hit = i; break; } last = q; } }
@@ -278,7 +288,7 @@ fn wallPat(id: u32, b: vec3f, x: f32, y: f32, fp: f32, seed: f32) -> vec3f { // 
         c = sh(hexc(in.m >> 8u), (b1 - 0.5) * 0.13 + (b2 - 0.5) * 0.13 + (gr - 0.5) * 0.10 * fine - 0.13 * cr); n2 = normalize(n + (vec3f(b2, b1, vn(w2 * 7.5 + 31.0)) - 0.5) * 0.75); hard = 0.9; }
     else if (id == 41u) { let q = textureLoad(signTex, vec2i(vec2f(textureDimensions(signTex)) * in.uv), 0); if (q.a < 0.5) { discard; } c = q.rgb / q.a; hard = 0.0; }
     else { c = sh(hexc(in.m >> 8u), (g - 0.5) * 0.03 * fine); eid = 100u + ((in.m >> 8u) & 1023u); }
-    if (world.snow > 0.5 && up && emi == 0.0) { let q = p.xz; let nn = vn(q * 0.5) * 0.55 + vn(q * 2.1) * 0.3 + h21(floor(q * 14.0)) * 0.15; if (nn < hard * select(1.0, 0.42, p.y < 0.06) * smoothstep(0.35, 0.75, n.y) * world.snow) { c = sh(vec3f(0.89, 0.925, 0.96), (vn(q * 0.8) - 0.5) * 0.05); kind = 5u; eid = 7u; } }
+    if (world.snow > 0.5 && up && emi == 0.0) { let q = p.xz; let nn = vn(q * 0.5) * 0.55 + vn(q * 2.1) * 0.3 + h21(floor(q * 14.0)) * 0.15; if (nn < mix(hard * select(1.0, 0.42, p.y < 0.06), 1.1, deep() * step(0.001, hard)) * smoothstep(0.35, 0.75, n.y) * min(world.snow, 1.0)) { c = sh(vec3f(0.89, 0.925, 0.96), (vn(q * 0.8) - 0.5) * 0.05); kind = 5u; eid = 7u; } }
     return gout(c, n2, p, kind, emi, eid);
 }`;
 
@@ -302,25 +312,25 @@ struct V { @builtin(position) pos: vec4f, @location(0) wp: vec3f, @location(1) u
         if (kind == 0u && !birch && h21(floor(vec2f(in.uv.x * 4.0, p.y * 5.0)) + t.seed * 9.0) > 0.82) { c = vec3f(0.26, 0.24, 0.21); } if (t.yaw > 200.0) { c = sh(vec3f(0.43, 0.39, 0.34), (g - 0.5) * 0.16); } if (world.leafDensity.w > 0.5 && kind != 3u && R < 0.034) { c = mix(c, world.leaf[kind * 4u + 1u + u32(in.s.x * 2.99)].rgb, 0.85); }
         if (((t.yaw > 50.0 && t.yaw < 200.0) || (birch && h21(vec2f(t.x, t.z)) > 0.6)) && abs(p.y - t.h - 1.02 - 0.03 * sin(in.uv.x * 12.0)) < 0.055 && R > 0.03 && g > 0.14) { c = vec3f(0.80, 0.27, 0.16); } // red ring painted on the trunks (photo no. 5)
         if ((p.y - t.h < 1.15 && R > 0.03 && (kind < 3u || u32(in.s.z) == 15u) && p.x > -147.0 && p.x < -30.0 && p.z > -420.0 && p.z < -112.0) || (p.y - t.h < 1.0 && R > 0.03 && kind < 3u && p.x > 512.0 && p.x < 700.0 && p.z > 14.0 && p.z < 48.0)) { c = vec3f(0.84, 0.83, 0.79); } // whitewashed against insects, as in photo no. 4
-        c = sh(c, (g - 0.5) * select(0.05, 0.14, R > 0.03) + (h21(vec2f(t.seed * 311.0, 7.0)) - 0.5) * 0.06); if (world.snow > 0.5 && ((n.y > 0.45 && R > 0.012) || (R < 0.02 && in.s.x > 0.86))) { c = vec3f(0.89, 0.92, 0.95); } return gout(c, n, p, 0u, 0.0, eid);
+        c = sh(c, (g - 0.5) * select(0.05, 0.14, R > 0.03) + (h21(vec2f(t.seed * 311.0, 7.0)) - 0.5) * 0.06); if (world.snow > 0.5 && ((n.y > 0.45 - 0.25 * deep() && R > 0.012) || (R < 0.02 && in.s.x > 0.86 - 0.7 * deep()) || (deep() > 0.0 && R > 0.012 && dot(n, vec3f(-0.8, 0.0, -0.6)) > 0.80 + 0.26 * (vn(vec2f(p.y * 1.7, in.uv.x * 6.0) + t.seed * 40.0) - 0.4)))) { c = vec3f(0.89, 0.92, 0.95); if (deep() > 0.0) { return gout(c, n, p, 5u, 0.0, eid); } } return gout(c, n, p, 0u, 0.0, eid);
     }
     let u = in.uv * 2.0 - 1.0; let sd = in.s.x; let r = length(u); let bare = world.leafDensity.w > 0.5 && kind != 3u; let tv = h21(vec2f(t.seed * 311.0, 7.0)) - 0.5;
     if (bare) { // hedge without leaves
-        if (h21(floor(in.uv * 15.0) + sd * 77.0) > 0.42) { discard; } var c = sh(world.leaf[kind * 4u + u32(1.0 + h21(floor(in.uv * 6.0) + sd * 13.0) * 2.99)].rgb, tv * 0.05); if (world.snow > 0.5 && n.y > -0.2 && h21(floor(p.xz * 9.0) + floor(p.y * 9.0) * 5.0) < 0.10 + 0.22 * max(0.0, n.y)) { c = vec3f(0.90, 0.93, 0.965); } return gout(c, n, p, 3u, 0.0, eid);
+        if (h21(floor(in.uv * 15.0) + sd * 77.0) > 0.42) { discard; } var c = sh(world.leaf[kind * 4u + u32(1.0 + h21(floor(in.uv * 6.0) + sd * 13.0) * 2.99)].rgb, tv * 0.05); if (world.snow > 0.5 && n.y > -0.2 && h21(floor(p.xz * 9.0) + floor(p.y * 9.0) * 5.0) < 0.10 + 0.22 * max(0.0, n.y) + 0.55 * deep()) { c = vec3f(0.90, 0.93, 0.965); } return gout(c, n, p, 3u, 0.0, eid);
     }
     if (kind == 3u) { // bough: needles stand like the teeth of a comb on both sides of a stem
         let far = fw > 0.09; let pine = u32(in.s.z) == 15u; let N = select(select(15.0, 24.0, pine && fw < 0.045), 6.0, far); let ax = abs(u.x); let row = in.uv.y * N - ax * 2.3; let id = floor(row); let sideq = select(0.0, 5.0, u.x > 0.0); let q = h21(vec2f(id + sideq, sd * 61.0)); let env = (0.16 + 0.95 * pow(max(1.0 - in.uv.y, 0.0), 0.75) * min(1.0, in.uv.y * 4.0 + 0.35)) * (0.70 + 0.45 * q); let k2 = h21(floor(vec2f(in.uv.y * 40.0, u.x * 14.0)) + sd * 29.0);
         if (ax > env || (!far && fract(row) > select(0.74, 0.56, pine) && ax > select(0.10, 0.05, pine)) || (in.uv.y > 0.93 && q > 0.5)) { discard; }
         let tip = clamp(max(ax / max(env, 0.05), in.uv.y) * 1.15 - 0.15, 0.0, 1.0); let tone = 3.1 - 2.6 * tip * (0.55 + 0.45 * in.uv.y) + (q - 0.5) * 1.5 + (k2 - 0.5) * 1.0; var c = sh(world.leaf[12u + u32(clamp(tone, 0.0, 3.0))].rgb, tv * 0.06 + (fract(row) - 0.4) * -0.05);
         if (pine) { c = c * vec3f(0.86, 0.84, 0.80); }
-        n = normalize(n + vec3f(q - 0.5, 0.0, k2 - 0.5) * 0.8 + vec3f(0.0, (0.5 - fract(row)) * 0.5, 0.0)); if (world.snow > 0.5 && n.y > 0.35 && h21(floor(p.xz * 6.0) + floor(p.y * 3.0)) < select(0.55, 0.20, pine) && tip < 0.86) { return gout(sh(vec3f(0.89, 0.925, 0.96), (k2 - 0.5) * 0.05), n, p, 5u, 0.0, eid); } return gout(c, n, p, 3u, 0.0, eid);
+        n = normalize(n + vec3f(q - 0.5, 0.0, k2 - 0.5) * 0.8 + vec3f(0.0, (0.5 - fract(row)) * 0.5, 0.0)); if (world.snow > 0.5 && n.y > 0.35 - 0.4 * deep() && h21(floor(p.xz * 6.0) + floor(p.y * 3.0)) < select(0.55, 0.20, pine) + 0.42 * deep() && tip < 0.86 + 0.1 * deep()) { return gout(sh(vec3f(0.89, 0.925, 0.96), (k2 - 0.5) * 0.05), n, p, 5u, 0.0, eid); } return gout(c, n, p, 3u, 0.0, eid);
     }
     let near = clamp(1.5 - fw * 11.0, 0.0, 1.0); let cells = select(7.0, 12.0, near > 0.3); let cell = floor(in.uv * cells); let h = h21(cell + sd * 173.0); var keep = h < 1.36 - r * 1.2; let k2 = h21(cell * 1.7 + sd * 29.0); var fine = (k2 - 0.5) * 2.7;
     if (kind == 1u) { let cx = floor(in.uv.x * select(9.0, 15.0, near > 0.3)); keep = h21(vec2f(cx, sd * 41.0)) < 0.66 && abs(u.y) < 0.5 + 0.5 * h21(vec2f(cx, sd * 19.0)) && abs(u.x) < 0.95 && h < 0.86; fine = (h21(vec2f(cx, sd * 7.0)) - 0.5) * 1.6 + (k2 - 0.5) * 1.5; }
     if (!keep) { discard; }
     n = normalize(n + (vec3f(h21(cell + sd * 11.0), h21(cell + sd * 23.0), k2) - 0.5) * 1.1); var tone = 1.25 + (0.6 - in.s.y) * 1.9 + fine - n.y * 0.6; if (kind == 4u && world.season < 0.5) { tone = k2 * 3.4; }
     var c = world.leaf[kind * 4u + u32(clamp(tone, 0.0, 3.0))].rgb; c = sh(c, tv * 0.06 + (h - 0.5) * 0.03); if (world.season > 1.5 && world.season < 2.5 && kind != 3u) { c = mix(c, c * vec3f(1.12, 0.78, 0.6), clamp(tv * 1.6, 0.0, 0.6)); if (t.yaw > 200.0) { c = mix(c, vec3f(dot(c, vec3f(0.4, 0.5, 0.1))) * vec3f(0.80, 0.86, 0.36), clamp(0.95 - max(tv, 0.0) * 2.6, 0.0, 0.9)); } }
-    if (world.snow > 0.5 && n.y > 0.05 && h21(floor(p.xz * 7.0) + floor(p.y * 5.0)) < 0.10 + n.y * 0.62 && k2 < 0.85) { c = sh(vec3f(0.89, 0.925, 0.96), (k2 - 0.5) * 0.05); return gout(c, n, p, 5u, 0.0, eid); }
+    if (world.snow > 0.5 && n.y > 0.05 - 0.2 * deep() && h21(floor(p.xz * 7.0) + floor(p.y * 5.0)) < 0.10 + n.y * 0.62 + 0.35 * deep() && k2 < 0.85 + 0.1 * deep()) { c = sh(vec3f(0.89, 0.925, 0.96), (k2 - 0.5) * 0.05); return gout(c, n, p, 5u, 0.0, eid); }
     return gout(c, n, p, 3u, 0.0, eid);
 }`;
 
@@ -334,7 +344,7 @@ const LEAF_FLAG: u32 = 0x80000000u; const FAR_T: f32 = 1e30;
 fn inv1(d: f32) -> f32 { return select(1.0 / d, 1e30, abs(d) < 1e-10); }
 fn boxT(o: vec3f, i: vec3f, n: BVHNode) -> f32 { let a = (vec3f(n.minX, n.minY, n.minZ) - o) * i; let b = (vec3f(n.maxX, n.maxY, n.maxZ) - o) * i; let lo = min(a, b); let hi = max(a, b); let e = max(max(lo.x, lo.y), max(lo.z, 0.0)); let x = min(min(hi.x, hi.y), hi.z); return select(FAR_T, e, e <= x); }
 fn triT(o: vec3f, d: vec3f, i: u32) -> f32 { // one-sided: only faces that look towards the ray
-    let e1 = bvhTris[i].e1; let e2 = bvhTris[i].e2; let h = cross(d, e2); let a = dot(e1, h); if (a < 1e-7) { return -1.0; } let g = 1.0 / a; let s = o - bvhTris[i].v0; let u = g * dot(s, h); if (u < 0.0 || u > 1.0) { return -1.0; } let q = cross(s, e1); let v = g * dot(d, q); if (v < 0.0 || u + v > 1.0) { return -1.0; } return g * dot(e2, q);
+    let e1 = bvhTris[i].e1; let e2 = bvhTris[i].e2; let h = cross(d, e2); let a = dot(e1, h); if (a < 1e-7) { return -1.0; } let g = 1.0 / a; let s = o - bvhTris[i].v0; let u = g * dot(s, h); if (u < 0.0 || u > 1.0) { return -1.0; } let q = cross(s, e1); let v = g * dot(d, q); if (v < 0.0 || v > 1.0 || u + v > 1.0 + bvhTris[i].p1) { return -1.0; } return g * dot(e2, q); // p1 = 1: parallelogram
 }
 fn hsh3(p: vec3f) -> f32 { var q = fract(p * 0.1031); q += dot(q, q.zyx + 31.32); return fract((q.x + q.y) * q.z); }
 fn treeT(o: vec3f, d: vec3f, tMax: f32, i: u32) -> f32 { // round clumps with holes between the leaves, and the trunk

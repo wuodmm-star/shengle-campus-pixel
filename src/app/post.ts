@@ -81,6 +81,7 @@ ${vertexWGSL}
 @group(0) @binding(0) var sceneTex: texture_2d<f32>;
 @group(0) @binding(1) var bloomTex: texture_2d<f32>;
 @group(0) @binding(2) var srcSamp: sampler;
+@group(0) @binding(3) var<uniform> zoom: vec4f; // x = pixels of the screen for one pixel of the picture
 
 fn aces(x: vec3f) -> vec3f {
     let a = 2.51;
@@ -92,7 +93,7 @@ fn aces(x: vec3f) -> vec3f {
 }
 
 fn grain(p: vec2f) -> f32 { // very fine paper grain, half a step of 255
-    let q = vec2u(p / 6.0) & vec2u(63u); var h = (q.x * 73856093u) ^ (q.y * 19349663u) ^ 0xa12ebfe0u; h = (h ^ (h >> 15u)) * 0x2c1b3c6du; h = (h ^ (h >> 12u)) * 0x297a2d39u; h ^= h >> 15u;
+    let q = vec2u(p * zoom.x / 6.0) & vec2u(63u); var h = (q.x * 73856093u) ^ (q.y * 19349663u) ^ 0xa12ebfe0u; h = (h ^ (h >> 15u)) * 0x2c1b3c6du; h = (h ^ (h >> 12u)) * 0x297a2d39u; h ^= h >> 15u;
     return select(-0.5, 0.5, (h & 1u) == 1u) / 255.0;
 }
 
@@ -136,6 +137,7 @@ function fullscreenPass(
 export interface PostProcess {
     resize(width: number, height: number): void;
     encode(encoder: GPUCommandEncoder, inputView: GPUTextureView, outputView: GPUTextureView): void;
+    setZoom(z: number): void;
     destroy(): void;
 }
 
@@ -179,6 +181,9 @@ export function createPostProcess(device: GPUDevice, outputFormat: GPUTextureFor
     const downsamplePipeline = makePipeline(downsampleModule, MIP_FORMAT, false);
     const upsamplePipeline = makePipeline(upsampleModule, MIP_FORMAT, true);
     const compositePipeline = makePipeline(compositeModule, outputFormat, false);
+
+    const zoomBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(zoomBuffer, 0, new Float32Array([1, 0, 0, 0]));
 
     let mips: Mip[] = [];
     let cachedWidth = 0;
@@ -309,6 +314,7 @@ export function createPostProcess(device: GPUDevice, outputFormat: GPUTextureFor
                         { binding: 0, resource: inputView },
                         { binding: 1, resource: mips[0].view },
                         { binding: 2, resource: nearestSampler },
+                        { binding: 3, resource: { buffer: zoomBuffer } },
                     ],
                 });
                 cachedInputView = inputView;
@@ -338,6 +344,10 @@ export function createPostProcess(device: GPUDevice, outputFormat: GPUTextureFor
             }
 
             fullscreenPass(encoder, compositePipeline, compositeBindGroup!, outputView, "clear");
+        },
+
+        setZoom(z: number): void {
+            device.queue.writeBuffer(zoomBuffer, 0, new Float32Array([z, 0, 0, 0]));
         },
 
         destroy(): void {

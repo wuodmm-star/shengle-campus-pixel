@@ -1,6 +1,6 @@
 // Changed copy of the Texel Splatting renderer, (c) 2026 Dylan Ebert, MIT licence (see engine/LICENSE).
 // Changed for the campus: materials, rays with trees, water, lamps, distance, and probes that are only redrawn when needed.
-import { groundShader, solidShader, treeShader, moverShader, personShader, TRACE_WGSL, WORLD_WGSL } from "./shaders.js";
+import { groundShader, solidShader, treeShader, moverShader, snowShader, withSnow, personShader, TRACE_WGSL, WORLD_WGSL } from "./shaders.js";
 import {
     POINT_LIGHT_WGSL,
     SLICE_TARGETS,
@@ -51,6 +51,7 @@ const GRID_CULL_COS = Math.cos(103 * DEG);
 // instead of a stale texel.
 const EYE_MARGIN = 0.05;
 const EYE_SLACK = 0.05;
+const SMOOTH_MARGIN = 0.35; // smooth mode: the eye face is a few pictures old, so a little more around the view
 const GRID_MARGIN = 0.5;
 const GRID_SLACK = 0.25;
 
@@ -59,8 +60,10 @@ const PROBE_PARAMS_WGSL = /* wgsl */ `
 struct ProbeParams {
     origins: array<vec4<f32>, 3>,
     ranges: array<vec4<f32>, 3>,
-    masks: vec4<f32>,
+    masks: vec4<f32>,   // w = 1: smooth mode; y is then the slot of each standing face
     state: vec4<f32>,
+    view: mat4x4<f32>,
+    layer: array<vec4<f32>, 18>, // place of each layer; w: 0 hidden, 1 shown, 0..1 coming, 1..2 going
 }`;
 
 interface TransitionState {
@@ -147,6 +150,7 @@ function updateTransition(
 }
 
 export interface SplatEncoder {
+    smooth: { budget: number; step: number };
     invalidate(): void;
     encode(
         encoder: GPUCommandEncoder,
@@ -174,6 +178,49 @@ export interface SplatEncoder {
 }
 
 // Everything that has to be compiled. It does not depend on the size of the probes, so it can start before the campus is loaded and is used again when the size changes.
+// The programs that draw the scene. snow = true: with thick snow on everything
+export async function prepareScene(device: GPUDevice, world: any, { gbufferLayout, bonesLayout }: any, snow: boolean): Promise<any> {
+    const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const worldLayout = device.createBindGroupLayout({
+        entries: [
+            { binding: 0, visibility: VF, buffer: { type: "uniform" } },
+            { binding: 1, visibility: VF, texture: { sampleType: "uint" } },
+            { binding: 2, visibility: VF, texture: { sampleType: "float" } },
+            { binding: 3, visibility: VF, buffer: { type: "read-only-storage" } },
+            { binding: 4, visibility: VF, texture: { sampleType: "float" } },
+            ...(snow ? [{ binding: 5, visibility: VF, texture: { sampleType: "float" as const } }, { binding: 6, visibility: VF, texture: { sampleType: "float" as const } }, { binding: 7, visibility: VF, sampler: { type: "filtering" as const } }, { binding: 8, visibility: VF, buffer: { type: "uniform" as const } }] : []),
+        ],
+    });
+    const gbufferPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [gbufferLayout, worldLayout] });
+    const TARGETS: GPUColorTargetState[] = [{ format: "rgba8unorm" }, { format: "rgba8unorm" }, { format: "r32float" }, { format: "r32uint" }];
+    const DEPTH: GPUDepthStencilState = { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" };
+    const make = (code: string, vs: string, fs: string, buffers: GPUVertexBufferLayout[], cullMode: GPUCullMode) => {
+        const module = device.createShaderModule({ code: snow ? withSnow(code) : code });
+        return device.createRenderPipelineAsync({ layout: gbufferPipelineLayout, vertex: { module, entryPoint: vs, buffers }, fragment: { module, entryPoint: fs, targets: TARGETS }, primitive: { topology: "triangle-list", cullMode, frontFace: "cw" }, depthStencil: DEPTH });
+    };
+    const gCode = groundShader(world.U0, world.V1, world.W, world.H, world.K);
+    const solidBuffers: GPUVertexBufferLayout[] = [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x2" }, { shaderLocation: 2, offset: 20, format: "snorm8x4" }, { shaderLocation: 3, offset: 24, format: "uint32" }] }];
+    const treeBuffers: GPUVertexBufferLayout[] = [
+        { arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "snorm8x4" }, { shaderLocation: 2, offset: 16, format: "unorm8x4" }] },
+        { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 3, offset: 0, format: "uint32" }] },
+    ];
+    const moverBuffers: GPUVertexBufferLayout[] = [{ arrayStride: 40, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }, { shaderLocation: 1, offset: 16, format: "float32x3" }, { shaderLocation: 2, offset: 28, format: "uint32" }, { shaderLocation: 3, offset: 32, format: "uint32" }, { shaderLocation: 4, offset: 36, format: "float32" }] }];
+    const personBuffers: GPUVertexBufferLayout[] = [
+        { arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: "snorm16x4" }, { shaderLocation: 1, offset: 8, format: "snorm8x4" }, { shaderLocation: 2, offset: 12, format: "uint8x4" }, { shaderLocation: 3, offset: 16, format: "unorm8x4" }] },
+        { arrayStride: 112, stepMode: "instance", attributes: [0, 1, 2].map((i) => ({ shaderLocation: 4 + i, offset: i * 16, format: "float32x4" as GPUVertexFormat })).concat([3, 4, 5, 6].map((i) => ({ shaderLocation: 4 + i, offset: i * 16, format: "uint32x4" as GPUVertexFormat }))) },
+    ];
+    const personModule = device.createShaderModule({ code: snow ? withSnow(personShader(world.joints)) : personShader(world.joints) });
+    const personPipeline = device.createRenderPipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [gbufferLayout, worldLayout, bonesLayout] }), vertex: { module: personModule, entryPoint: "vs", buffers: personBuffers }, fragment: { module: personModule, entryPoint: "fs", targets: TARGETS }, primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil: DEPTH });
+    const [planePipeline, shellPipeline, solidPipeline, treePipeline, moverPipeline] = [
+        make(gCode, "vsPlane", "fsPlane", [], "none"), make(gCode, "vsShell", "fsShell", [], "none"),
+        make(solidShader(world.U0, world.V1, world.W, world.H, world.K), "vs", "fs", solidBuffers, "back"), make(treeShader(), "vs", "fs", treeBuffers, "none"),
+        make(moverShader(), "vs", "fs", moverBuffers, "none"),
+    ];
+    const snowPipeline = snow ? make(snowShader(), "vs", "fs", [{ arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "uint32" }] }], "none") : null;
+    const [p0, p1, p2, p3, p4, p5, p6] = await Promise.all([personPipeline, planePipeline, shellPipeline, solidPipeline, treePipeline, moverPipeline, snowPipeline]);
+    return { worldLayout, personPipeline: p0, planePipeline: p1, shellPipeline: p2, solidPipeline: p3, treePipeline: p4, moverPipeline: p5, snowPipeline: p6 };
+}
+
 export async function prepare(device: GPUDevice, world: any): Promise<any> {
 
     const gbufferLayout = device.createBindGroupLayout({
@@ -186,41 +233,7 @@ export async function prepare(device: GPUDevice, world: any): Promise<any> {
         ],
     });
     const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
-    const worldLayout = device.createBindGroupLayout({
-        entries: [
-            { binding: 0, visibility: VF, buffer: { type: "uniform" } },
-            { binding: 1, visibility: VF, texture: { sampleType: "uint" } },
-            { binding: 2, visibility: VF, texture: { sampleType: "float" } },
-            { binding: 3, visibility: VF, buffer: { type: "read-only-storage" } },
-            { binding: 4, visibility: VF, texture: { sampleType: "float" } },
-        ],
-    });
-    const gbufferPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [gbufferLayout, worldLayout] });
-    const TARGETS: GPUColorTargetState[] = [{ format: "rgba8unorm" }, { format: "rgba8unorm" }, { format: "r32float" }, { format: "r32uint" }];
-    const DEPTH: GPUDepthStencilState = { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" };
-    const make = (code: string, vs: string, fs: string, buffers: GPUVertexBufferLayout[], cullMode: GPUCullMode) => {
-        const module = device.createShaderModule({ code });
-        return device.createRenderPipelineAsync({ layout: gbufferPipelineLayout, vertex: { module, entryPoint: vs, buffers }, fragment: { module, entryPoint: fs, targets: TARGETS }, primitive: { topology: "triangle-list", cullMode, frontFace: "cw" }, depthStencil: DEPTH });
-    };
-    const gCode = groundShader(world.U0, world.V1, world.W, world.H, world.K);
-    const solidBuffers: GPUVertexBufferLayout[] = [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x2" }, { shaderLocation: 2, offset: 20, format: "snorm8x4" }, { shaderLocation: 3, offset: 24, format: "uint32" }] }];
-    const treeBuffers: GPUVertexBufferLayout[] = [
-        { arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "snorm8x4" }, { shaderLocation: 2, offset: 16, format: "unorm8x4" }] },
-        { arrayStride: 4, stepMode: "instance", attributes: [{ shaderLocation: 3, offset: 0, format: "uint32" }] },
-    ];
-    const moverBuffers: GPUVertexBufferLayout[] = [{ arrayStride: 40, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }, { shaderLocation: 1, offset: 16, format: "float32x3" }, { shaderLocation: 2, offset: 28, format: "uint32" }, { shaderLocation: 3, offset: 32, format: "uint32" }, { shaderLocation: 4, offset: 36, format: "float32" }] }];
-    const bonesLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }] });
-    const personBuffers: GPUVertexBufferLayout[] = [
-        { arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: "snorm16x4" }, { shaderLocation: 1, offset: 8, format: "snorm8x4" }, { shaderLocation: 2, offset: 12, format: "uint8x4" }, { shaderLocation: 3, offset: 16, format: "unorm8x4" }] },
-        { arrayStride: 112, stepMode: "instance", attributes: [0, 1, 2].map((i) => ({ shaderLocation: 4 + i, offset: i * 16, format: "float32x4" as GPUVertexFormat })).concat([3, 4, 5, 6].map((i) => ({ shaderLocation: 4 + i, offset: i * 16, format: "uint32x4" as GPUVertexFormat }))) },
-    ];
-    const personModule = device.createShaderModule({ code: personShader(world.joints) });
-    const personPipeline = device.createRenderPipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [gbufferLayout, worldLayout, bonesLayout] }), vertex: { module: personModule, entryPoint: "vs", buffers: personBuffers }, fragment: { module: personModule, entryPoint: "fs", targets: TARGETS }, primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil: DEPTH });
-    const [planePipeline, shellPipeline, solidPipeline, treePipeline, moverPipeline] = [
-        make(gCode, "vsPlane", "fsPlane", [], "none"), make(gCode, "vsShell", "fsShell", [], "none"),
-        make(solidShader(world.U0, world.V1, world.W, world.H, world.K), "vs", "fs", solidBuffers, "back"), make(treeShader(), "vs", "fs", treeBuffers, "none"),
-        make(moverShader(), "vs", "fs", moverBuffers, "none"),
-    ];
+    const bonesLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }] }), scene = prepareScene(device, world, { gbufferLayout, bonesLayout }, false);
 
     const LIGHTING_PARAMS_WGSL = /* wgsl */ `
 struct LightingParams {
@@ -233,6 +246,7 @@ struct LightingParams {
     activeProbes: u32, pointLightCount: u32, people: u32, quality: u32,
     viewProj: mat4x4f,
     fresh: u32, tris: u32, grid: u32, _c: u32,
+    faceO: array<vec4f, 6>, // smooth mode: place and layer of each standing face
 }`;
 
     const DIR_TO_FACE_UV_UINT_WGSL = /* wgsl */ `
@@ -289,7 +303,8 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
             @group(0) @binding(14) var<storage, read> clumps: array<Clump>;
             @group(0) @binding(15) var<uniform> folk: array<vec4f, 32>;
             @group(0) @binding(16) var litRead: texture_2d_array<f32>;
-            @group(0) @binding(17) var<uniform> part: vec4u;
+            struct Part { base: u32, first: u32, flags: u32, y0: u32, origin: vec4f }
+            @group(0) @binding(17) var<uniform> part: Part;
             ${TRACE_WGSL}
             ${OKLAB_WGSL}
             ${NOISE_WGSL}
@@ -363,13 +378,13 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
 
             @compute @workgroup_size(8, 8, 1)
             fn main(@builtin(global_invocation_id) id: vec3u) {
-                let size = textureDimensions(cubeRadialTex).x; let gid = vec3u(id.xy, id.z + part.x);
+                let size = textureDimensions(cubeRadialTex).x; let gid = vec3u(id.x, id.y + part.y0, id.z + part.base + part.first); let store = gid.xy; let out = id.z + part.first; let single = (part.flags & 1u) != 0u;
                 if (gid.x >= size || gid.y >= size) { return; }
 
                 let probeIdx = gid.z / 6u;
                 let face = gid.z % 6u;
 
-                if ((lp.activeProbes & (1u << probeIdx)) == 0u) { return; }
+                if (!single && (lp.activeProbes & (1u << probeIdx)) == 0u) { return; }
 
                 var origin: vec3f;
                 var faceMask: u32;
@@ -378,7 +393,7 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
                     case 1u: { origin = lp.origin1; faceMask = lp.faceMask1; }
                     default: { origin = lp.origin2; faceMask = lp.faceMask2; }
                 }
-                if ((faceMask & (1u << face)) == 0u) { return; }
+                if (single) { origin = part.origin.xyz; } else if ((faceMask & (1u << face)) == 0u) { return; }
 
                 let coords = vec2i(gid.xy);
                 let radial = textureLoad(cubeRadialTex, coords, gid.z, 0).r;
@@ -388,19 +403,30 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
                 let absDir = abs(dir); let maxComp = max(absDir.x, max(absDir.y, absDir.z));
                 let chebyshev = radial * (lp.far0 - lp.near0) + lp.near0;
                 let worldPos = origin + dir * (chebyshev / maxComp);
-                let margin = select(${GRID_MARGIN}, ${EYE_MARGIN}, isEye); let slack = select(select(${GRID_SLACK}, ${EYE_SLACK}, isEye), 0.0, isSky);
-                if (!inView(select(vec4f(worldPos, 1.0), vec4f(dir, 0.0), isSky), margin, slack)) { textureStore(cubeLitTex, id.xy, id.z, vec4f(0.0)); return; }
+                let margin = select(${GRID_MARGIN}, select(${EYE_MARGIN}, ${SMOOTH_MARGIN}, single), isEye); let slack = select(select(${GRID_SLACK}, ${EYE_SLACK}, isEye), 0.0, isSky);
+                if ((isEye || !single) && !inView(select(vec4f(worldPos, 1.0), vec4f(dir, 0.0), isSky), margin, slack)) { textureStore(cubeLitTex, store, out, vec4f(0.0)); return; }
                 let eid = textureLoad(probeEidTex, coords, gid.z, 0).r;
-                if (isEye && eid < 0x10000u) { // already lit in the standing probe?
+                var alpha = 1.0;
+                if (single && isEye && eid < 0x10000u) { // smooth mode: the standing face shows it already, unless a person's shadow falls on it or it is water close by
+                    var q = select(worldPos - lp.origin1, dir, isSky); var g = dirToFaceUV(q, size); let fo = lp.faceO[g.z]; let f0 = g.z; q = select(worldPos - fo.xyz, dir, isSky); g = dirToFaceUV(q, size); let l = u32(max(fo.w, 0.0));
+                    if (fo.w > 0.0 && g.z == f0) {
+                        let gr = textureLoad(cubeRadialTex, vec2i(g.xy), l, 0).r; let a = max(abs(q.x), max(abs(q.y), abs(q.z)));
+                        if (select(gr < 0.999 && abs(gr * (lp.far0 - lp.near0) + lp.near0 - a) < 0.03 + a * 0.012 && textureLoad(probeEidTex, vec2i(g.xy), l, 0).r == eid, gr >= 0.999, isSky)) {
+                            var moving = false; if (!isSky && chebyshev < 60.0) { let ns = textureLoad(cubeNormalTex, coords, gid.z, 0); let kd = u32(ns.b * 255.0 + 0.5) & 7u; moving = kd == 1u; if (!moving && lp.people > 0u && lp.shadowFade > 0.0) { let n = decodeNormal(ns.rg); moving = dot(n, lp.sunDir) > 0.0 && folkHit(worldPos + n * 0.03, lp.sunDir); } }
+                            if (!moving) { textureStore(cubeLitTex, store, out, vec4f(textureLoad(litRead, vec2i(g.xy), l - 6u, 0).rgb, 0.25)); return; }
+                            alpha = 0.5;
+                        }
+                    }
+                } else if (isEye && eid < 0x10000u) { // already lit in the standing probe?
                     let go = select(lp.origin2, lp.origin1, lp.grid == 1u); let q = select(worldPos - go, dir, isSky); let g = dirToFaceUV(q, size); let l = lp.grid * 6u + g.z; let gr = textureLoad(cubeRadialTex, vec2i(g.xy), l, 0).r; let a = max(abs(q.x), max(abs(q.y), abs(q.z)));
                     let same = select(gr < 0.999 && abs(gr * (lp.far0 - lp.near0) + lp.near0 - a) < 0.03 + a * 0.012 && textureLoad(probeEidTex, vec2i(g.xy), l, 0).r == eid, gr >= 0.999, isSky);
-                    if (same) { let c = textureLoad(litRead, vec2i(g.xy), l - 6u, 0); if (c.a > 0.0) { textureStore(cubeLitTex, id.xy, id.z, c); return; } }
+                    if (same) { let c = textureLoad(litRead, vec2i(g.xy), l - 6u, 0); if (c.a > 0.0) { textureStore(cubeLitTex, store, out, c); return; } }
                 }
                 var L: Lit; L.color = vec3f(0.0); L.dir = dir; L.sky = 1.0; L.tint = vec3f(1.0);
                 if (!isSky) {
                     let albedo = textureLoad(cubeAlbedoTex, coords, gid.z, 0).rgb;
                     let normalSample = textureLoad(cubeNormalTex, coords, gid.z, 0);
-                    L = campusLight(worldPos, decodeNormal(normalSample.rg), albedo, normalSample.a, u32(normalSample.b * 255.0 + 0.5), normalize(worldPos - lp.origin0), chebyshev);
+                    L = campusLight(worldPos, decodeNormal(normalSample.rg), albedo, normalSample.a, u32(normalSample.b * 255.0 + 0.5), normalize(worldPos - select(lp.origin0, origin, single)), chebyshev, (part.flags & 2u) == 0u);
                 }
                 var color = L.color;
                 if (L.sky > 0.0) { color += sampleSky(L.dir) * L.sky; }
@@ -415,7 +441,7 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
                     }
                 }
                 var posterized = posterize(color); if (isSky) { posterized = skyVeil(posterized, dir); }
-                textureStore(cubeLitTex, id.xy, id.z, vec4f(posterized, 1.0));
+                textureStore(cubeLitTex, store, out, vec4f(posterized, alpha));
             }
         `,
     });
@@ -496,6 +522,18 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
             @group(0) @binding(3) var<uniform> params: ProbeParams;
             @group(0) @binding(4) var probeLit: texture_2d_array<f32>;
 
+            fn texelDir(face: u32, u: f32, v: f32) -> vec3<f32> {
+                let sc = 2.0 * u - 1.0;
+                let tc = 2.0 * v - 1.0;
+                switch (face) {
+                    case 0u: { return vec3(1.0, -tc, -sc); }
+                    case 1u: { return vec3(-1.0, -tc, sc); }
+                    case 2u: { return vec3(sc, 1.0, tc); }
+                    case 3u: { return vec3(sc, -1.0, -tc); }
+                    case 4u: { return vec3(sc, -tc, 1.0); }
+                    default: { return vec3(-sc, -tc, -1.0); }
+                }
+            }
 
             @compute @workgroup_size(64)
             fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -510,16 +548,24 @@ fn dirToFaceUV(dir: vec3<f32>, size: u32) -> vec3<u32> {
                 let eyeMask = u32(params.masks.x);
                 let gridMask = u32(params.masks.y);
                 let prevMask = u32(params.masks.z);
+                let smooth_ = params.masks.w > 0.5;
                 var mask = gridMask;
                 if (probeIdx == ${PROBE_EYE}u) { mask = eyeMask; }
                 else if (probeIdx == 2u) { mask = prevMask; }
-                if ((mask & (1u << face)) == 0u) { return; }
+                if (smooth_) { if (params.layer[slot].w <= 0.0) { return; } }
+                else if ((mask & (1u << face)) == 0u) { return; }
 
                 let px = texelIdx % PROBE_SIZE_C;
                 let py = texelIdx / PROBE_SIZE_C;
                 let radial = textureLoad(probeRadial, vec2<u32>(px, py), slot, 0).r;
                 if (radial >= 0.999) { return; }
-                if (textureLoad(probeLit, vec2<u32>(px, py), slot, 0).a == 0.0) { return; }
+                let a = textureLoad(probeLit, vec2<u32>(px, py), slot, 0).a; if (a == 0.0) { return; }
+                if (smooth_) { // leave out what the standing probe shows as well, and what is not in the picture
+                    if (probeIdx == ${PROBE_EYE}u && a < 0.4) { return; }
+                    let n = f32(PROBE_SIZE_C); let ch = params.ranges[0].x + radial * (params.ranges[0].y - params.ranges[0].x);
+                    let c = params.view * vec4(params.layer[slot].xyz + texelDir(face, (f32(px) + 0.5) / n, (f32(py) + 0.5) / n) * ch, 1.0); let lim = c.w * 1.01 + 0.03 + ch * 2.0 / n;
+                    if (c.w < -0.05 || abs(c.x) > lim || abs(c.y) > lim) { return; }
+                }
 
                 let idx = atomicAdd(&indirectArgs[1u], 1u);
                 vis[idx] = slot * FACE_TEXELS + texelIdx;
@@ -666,7 +712,7 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
             { binding: 0, visibility: V | F, buffer: { type: "uniform" } },
             {
                 binding: 1,
-                visibility: F,
+                visibility: V | F,
                 texture: { sampleType: "float", viewDimension: "2d-array" },
             },
             {
@@ -791,7 +837,7 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
                 let near = params.ranges[probeIdx].x;
                 let far = params.ranges[probeIdx].y;
                 let chebyshev = near + radial * (far - near);
-                let origin = params.origins[probeIdx].xyz;
+                let origin = params.layer[layer].xyz;
 
                 let sizeF = f32(size);
                 let halfTexel = 0.5 / sizeF;
@@ -849,7 +895,7 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
                 let h = (tid * 2654435761u) >> 24u;
                 output.position.z += f32(h) * 1e-9 * output.position.w;
                 if (probeIdx == ${PROBE_EYE}u) {
-                    if (textureLoad(probeEidTex, vec2<u32>(px, py), layer, 0).r < 0x10000u) { output.position.z += 0.001 * output.position.w; }
+                    if (textureLoad(probeEidTex, vec2<u32>(px, py), layer, 0).r < 0x10000u) { let a = textureLoad(probeLitTex, vec2<u32>(px, py), layer, 0).a; output.position.z += select(0.001, -0.001, a > 0.4 && a < 0.6) * output.position.w; } // 0.5 = shadow of a person or moving water: in front of the standing one
                 }
 
                 if (isPrev) {
@@ -894,7 +940,10 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
                 var color = litColor.rgb;
                 let isEye = probeIdx == ${PROBE_EYE}u;
                 var alpha = 1.0;
-                if (!isEye) {
+                if (params.masks.w > 0.5) {
+                    let k = params.layer[layer].w; let threshold = bayer4(vec2<u32>(input.position.xy));
+                    if (k < 1.0) { if (threshold >= k) { discard; } } else if (threshold < k - 1.0) { discard; }
+                } else if (!isEye) {
                     if (isPrev) {
                         alpha = fadeT;
                     } else if (fadeT > 0.0 && fadeT < 1.0) {
@@ -939,10 +988,11 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
 
                 let size = textureDimensions(probeRadialTex).x;
                 let fuv = dirToFaceUVf(dir);
-                let face = u32(fuv.x);
+                let face0 = u32(fuv.x);
                 let fSize = f32(size);
                 let fpx = clamp(u32(fuv.y * fSize), 0u, size - 1u);
                 let fpy = clamp(u32(fuv.z * fSize), 0u, size - 1u);
+                var face = face0; if (params.masks.w > 0.5) { if (params.layer[face0].w <= 0.0 || textureLoad(probeLitTex, vec2<u32>(fpx, fpy), face0, 0).a == 0.0) { face = face0 + select(6u, 12u, (u32(params.masks.y) & (1u << face0)) != 0u); } }
 
                 let radial = textureLoad(probeRadialTex, vec2<u32>(fpx, fpy), face, 0).r;
                 let isSky = radial >= 0.999;
@@ -991,12 +1041,12 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
         depthStencil: splatDepthStencil,
         primitive: { topology: "triangle-list", cullMode: "none" },
     });
-    const names = ["personPipeline", "planePipeline", "shellPipeline", "solidPipeline", "treePipeline", "moverPipeline", "lightingPipeline", "cullPipeline", "edgeMaskPipeline", "splatPipeline", "backgroundPipeline"], all = await Promise.all([personPipeline, planePipeline, shellPipeline, solidPipeline, treePipeline, moverPipeline, lightingPipeline, cullPipeline, edgeMaskPipeline, splatPipeline, backgroundPipeline]);
-    return { bonesLayout, gbufferLayout, worldLayout, lightingBindGroupLayout, cullBindGroupLayout, edgeMaskBindGroupLayout, splatBindGroupLayout, ...Object.fromEntries(names.map((n, i) => [n, all[i]])) };
+    const names = ["lightingPipeline", "cullPipeline", "edgeMaskPipeline", "splatPipeline", "backgroundPipeline"], [plain, ...all] = await Promise.all([scene, lightingPipeline, cullPipeline, edgeMaskPipeline, splatPipeline, backgroundPipeline]);
+    return { bonesLayout, gbufferLayout, plain, lightingBindGroupLayout, cullBindGroupLayout, edgeMaskBindGroupLayout, splatBindGroupLayout, ...Object.fromEntries(names.map((n, i) => [n, all[i]])) };
 }
 
 export function createSplat(config: any): SplatEncoder {
-    const { bonesLayout, personPipeline, gbufferLayout, worldLayout, lightingBindGroupLayout, cullBindGroupLayout, edgeMaskBindGroupLayout, splatBindGroupLayout, planePipeline, shellPipeline, solidPipeline, treePipeline, moverPipeline, lightingPipeline, cullPipeline, edgeMaskPipeline, splatPipeline, backgroundPipeline } = config.pipes;
+    const { bonesLayout, gbufferLayout, plain, lightingBindGroupLayout, cullBindGroupLayout, edgeMaskBindGroupLayout, splatBindGroupLayout, lightingPipeline, cullPipeline, edgeMaskPipeline, splatPipeline, backgroundPipeline } = config.pipes;
     const { device, world } = config;
     const PROBE_SIZE: number = config.probe;
     const FACE_TEXELS = PROBE_SIZE * PROBE_SIZE;
@@ -1027,7 +1077,7 @@ export function createSplat(config: any): SplatEncoder {
         dimension: "2d",
     });
     const probeDepth = device.createTexture({
-        size: [PROBE_SIZE, PROBE_SIZE, PROBE_LAYERS],
+        size: [PROBE_SIZE, PROBE_SIZE, 1],
         format: "depth32float",
         usage: GPUTextureUsage.RENDER_ATTACHMENT,
         dimension: "2d",
@@ -1052,9 +1102,7 @@ export function createSplat(config: any): SplatEncoder {
         eid: Array.from({ length: PROBE_LAYERS }, (_, i) =>
             probeEid.createView({ dimension: "2d", baseArrayLayer: i, arrayLayerCount: 1 }),
         ),
-        depth: Array.from({ length: PROBE_LAYERS }, (_, i) =>
-            probeDepth.createView({ dimension: "2d", baseArrayLayer: i, arrayLayerCount: 1 }),
-        ),
+        depth: probeDepth.createView({ dimension: "2d", baseArrayLayer: 0, arrayLayerCount: 1 }),
     };
 
     const arrayViews = {
@@ -1070,7 +1118,7 @@ export function createSplat(config: any): SplatEncoder {
     );
 
     const probeParamsBuffer = device.createBuffer({
-        size: 128,
+        size: 480,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -1093,16 +1141,19 @@ export function createSplat(config: any): SplatEncoder {
         size: FACE_TEXELS * PROBE_LAYERS * 4,
         usage: GPUBufferUsage.STORAGE,
     });
-    const worldBindGroup = device.createBindGroup({
-        layout: worldLayout,
+    const worldGroup = (layout: GPUBindGroupLayout, more: any[]) => device.createBindGroup({
+        layout,
         entries: [
             { binding: 0, resource: { buffer: config.worldBuffer } },
             { binding: 1, resource: config.classView },
             { binding: 2, resource: config.canopyView },
             { binding: 3, resource: { buffer: config.treeBuffer } },
             { binding: 4, resource: config.signView },
+            ...more,
         ],
     });
+    const plainGroup = worldGroup(plain.worldLayout, []), snowGroups = new WeakMap(); // one per scan of the snow
+    const snowGroup = (q: any) => { let o = snowGroups.get(q); if (!o) snowGroups.set(q, o = worldGroup(config.snow.pipes.worldLayout, [{ binding: 5, resource: q.views[0] }, { binding: 6, resource: q.views[1] }, { binding: 7, resource: q.sampler }, { binding: 8, resource: { buffer: q.area } }])); return o; };
 
     const faceBindGroups = faceUniformBuffers.map((buf) =>
         device.createBindGroup({
@@ -1114,13 +1165,14 @@ export function createSplat(config: any): SplatEncoder {
     // --- Lighting compute (18 layers) ---
 
     const lightingParamsBuffer = device.createBuffer({
-        size: 192,
+        size: 288,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     const litEye = probeLit.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: 6 }), litGrid = probeLit.createView({ dimension: "2d-array", baseArrayLayer: 6, arrayLayerCount: 12 });
-    const partBuffers = [0, 6].map((v) => { const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array([v, 0, 0, 0])); return b; });
-    const lightingGroup = (k: number) => device.createBindGroup({
+    const partBuffer = (v: number[]) => { const b = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array([...v, 0, 0, 0, 0])); return b; };
+    const partBuffers = [0, 6].map((v) => partBuffer([v, 0, 0, 0]));
+    const lightingGroup = (k: number, own: GPUBuffer = partBuffers[k]) => device.createBindGroup({
         layout: lightingBindGroupLayout,
         entries: [
             { binding: 0, resource: arrayViews.albedo },
@@ -1139,9 +1191,11 @@ export function createSplat(config: any): SplatEncoder {
             { binding: 13, resource: { buffer: config.treeBuffer } },
             { binding: 14, resource: { buffer: config.clumpBuffer } },
             { binding: 15, resource: { buffer: config.folkBuffer } },
-        ].concat([{ binding: 16, resource: k ? litEye : litGrid }, { binding: 17, resource: { buffer: partBuffers[k] } }, { binding: 18, resource: config.clouds.view }, { binding: 19, resource: config.clouds.sampler }] as any),
+        ].concat([{ binding: 16, resource: k ? litEye : litGrid }, { binding: 17, resource: { buffer: own } }, { binding: 18, resource: config.clouds.view }, { binding: 19, resource: config.clouds.sampler }] as any),
     });
     const lightEye = lightingGroup(0), lightGrid = lightingGroup(1);
+    // smooth mode: the light of one face, whole or in halves
+    const HALF = Math.ceil(PROBE_SIZE / 16) * 8, facePart = config.smooth ? Array.from({ length: PROBE_LAYERS }, (_, l) => [0, HALF].map((y) => partBuffer([l < 6 ? 0 : 6, l < 6 ? l : l - 6, l < 6 ? 1 : 3, y]))) : [], faceLight = facePart.map((q, l) => q.map((b) => lightingGroup(l < 6 ? 0 : 1, b)));
 
     const cullBindGroup = device.createBindGroup({
         layout: cullBindGroupLayout,
@@ -1183,38 +1237,201 @@ export function createSplat(config: any): SplatEncoder {
     const drawn = [0, 0, 0];
     const faceUniformData = new Float32Array(24);
     const ts = createTransitionState();
-    const probeData = new Float32Array(32);
+    const probeData = new Float32Array(120);
     const indirectData = new Uint32Array([6, 0, 0, 0]);
-    const lightingParamsData = new Float32Array(48);
+    const lightingParamsData = new Float32Array(72);
     const lightingU32 = new Uint32Array(lightingParamsData.buffer);
     let probeFrame = 0;
     // Faces each probe had in its mask when last lit; a face that entered the mask since is not drawn.
     const litMasks = [0, 0, 0];
 
     let gridSlot = 1;
-    const DETAIL = 110; // metres up to which sills, bands and railings are drawn as real parts
+    const DETAIL = config.smooth ? 70 : 110; // metres up to which sills, bands and railings are drawn as real parts
 
-    // Trees of one cube face, sorted by shape and by how fine they are drawn
+    // Trees of one cube face, sorted by shape and by how fine they are drawn. They stand in groups of 48 m x 48 m, so that most of the campus is left out at once.
     const instances = new Uint32Array(world.treeCount * 8), instanceBuffer = device.createBuffer({ size: instances.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-    const T: Float32Array = world.trees, NM = 24 * 6, cnt = new Uint32Array(NM), key = new Uint8Array(world.treeCount);
+    const NM = 24 * 6, cnt = new Uint32Array(NM), pos = new Uint32Array(NM), hit = new Uint32Array(world.treeCount), key = new Uint8Array(world.treeCount);
+    const ord = new Uint32Array(world.treeCount), P = new Float32Array(world.treeCount * 4), shape = new Uint8Array(world.treeCount * 2), groups: number[][] = [];
+    {
+        const T: Float32Array = world.trees, map = new Map<number, number[]>(); for (let i = 0; i < world.treeCount; i++) { if (T[i * 8] > 8000 || T[i * 8 + 1] > 8000) continue; const c = Math.floor((T[i * 8] + 4000) / 48) * 1000 + Math.floor((T[i * 8 + 1] + 4000) / 48), l = map.get(c); if (l) l.push(i); else map.set(c, [i]); }
+        let n = 0; for (const l of map.values()) {
+            const g = [n, 0, 1e9, 1e9, 1e9, -1e9, -1e9, -1e9, 0, 0, 0, 0]; for (const i of l) {
+                const k = i * 8, h = world.treeH[i], r = Math.max(T[k + 6], h * .5) * 1.25, q = [T[k], T[k + 7] + h * .5, T[k + 1]]; ord[n] = i; P.set([...q, r], n * 4); shape[n * 2] = T[k + 4] * 3; shape[n * 2 + 1] = T[k + 4] * 3 + (T[k + 4] < 20 && (T[k + 4] >> 2) !== 3 ? 72 : 0); n++;
+                for (let e = 0; e < 3; e++) { g[2 + e] = Math.min(g[2 + e], q[e] - r); g[5 + e] = Math.max(g[5 + e], q[e] + r); }
+            }
+            g[1] = n; g[8] = (g[2] + g[5]) / 2; g[9] = (g[3] + g[6]) / 2; g[10] = (g[4] + g[7]) / 2; g[11] = Math.max(g[5] - g[2], g[6] - g[3], g[7] - g[4]) / 2; groups.push(g);
+        }
+    }
     let bare = false;
-    function pickTrees(out: any[], used: number, face: number, ox: number, oy: number, oz: number, far: number): number {
-        const ax = face >> 1, sg = face & 1 ? -1 : 1, o0 = config.lod[0], o1 = config.lod[1]; cnt.fill(0); let total = 0;
-        for (let i = 0, k = 0; i < world.treeCount; i++, k += 8) {
-            key[i] = 255; const h = world.treeH[i], r = Math.max(T[k + 6], h * .5) * 1.25, x = T[k] - ox, y = T[k + 7] + h * .5 - oy, z = T[k + 1] - oz, a = sg * (ax === 0 ? x : ax === 1 ? y : z); if (a < -r || a - r > far) continue; const lim = a + r * 1.5;
-            if (ax !== 0 && (x > lim || -x > lim)) continue; if (ax !== 1 && (y > lim || -y > lim)) continue; if (ax !== 2 && (z > lim || -z > lim)) continue;
-            const d = Math.max(Math.abs(x), Math.abs(y), Math.abs(z)), l = d < o0 ? 0 : d < o1 ? 1 : 2, m = T[k + 4] * 3 + l + (bare && T[k + 4] < 20 && (T[k + 4] >> 2) !== 3 ? 72 : 0); key[i] = m; cnt[m]++; total++;
+    function pickTrees(out: any[], used: number, face: number, ox: number, oy: number, oz: number, far: number, view: number[][] | null): number {
+        const ax = face >> 1, sg = face & 1 ? -1 : 1, o0 = config.lod[0], o1 = config.lod[1], w = bare ? 1 : 0; cnt.fill(0); let total = 0;
+        const [v0, v1, v2, v3] = view || []; const off = (x: number, y: number, z: number, r: number) => view !== null && (v0[0] * x + v0[1] * y + v0[2] * z + v0[3] + v0[4] * r < 0 || v1[0] * x + v1[1] * y + v1[2] * z + v1[3] + v1[4] * r < 0 || v2[0] * x + v2[1] * y + v2[2] * z + v2[3] + v2[4] * r < 0 || v3[0] * x + v3[1] * y + v3[2] * z + v3[3] + v3[4] * r < 0);
+        const out3 = (x: number, y: number, z: number, r: number) => { const a = sg * (ax === 0 ? x : ax === 1 ? y : z); if (a < -r || a - r > far) return true; const lim = a + r * 1.5; return ax !== 0 && (x > lim || -x > lim) || ax !== 1 && (y > lim || -y > lim) || ax !== 2 && (z > lim || -z > lim); };
+        for (const g of groups) {
+            if (out3(g[8] - ox, g[9] - oy, g[10] - oz, g[11] * 1.34) || off(g[8], g[9], g[10], g[11])) continue;
+            for (let i = g[0], k = g[0] * 4; i < g[1]; i++, k += 4) {
+                const px = P[k], py = P[k + 1], pz = P[k + 2], r = P[k + 3], x = px - ox, y = py - oy, z = pz - oz; if (out3(x, y, z, r) || off(px, py, pz, r)) continue;
+                const d = Math.max(Math.abs(x), Math.abs(y), Math.abs(z)), m = shape[i * 2 + w] + (d < o0 ? 0 : d < o1 ? 1 : 2); hit[total] = i; key[total++] = m; cnt[m]++;
+            }
         }
         if (used + total > instances.length) return used;
-        const pos = new Uint32Array(NM); let q = used; for (let m = 0; m < NM; m++) { pos[m] = q; if (cnt[m]) out.push([m, q, cnt[m]]); q += cnt[m]; }
-        for (let i = 0; i < world.treeCount; i++) if (key[i] !== 255) instances[pos[key[i]]++] = i;
+        let q = used; for (let m = 0; m < NM; m++) { pos[m] = q; if (cnt[m]) out.push([m, q, cnt[m]]); q += cnt[m]; }
+        for (let i = 0; i < total; i++) instances[pos[key[i]]++] = ord[hit[i]];
         return q;
     }
 
+    // visible points and the picture itself
+    function show(encoder: GPUCommandEncoder, viewProj: Float32Array, [cx, cy, cz]: number[], colorView: GPUTextureView, depthView: GPUTextureView) {
+        // Reset indirect args and run cull
+        indirectData[1] = 0;
+        device.queue.writeBuffer(indirectArgsBuffer, 0, indirectData);
+
+        const cullPass = encoder.beginComputePass();
+        cullPass.setPipeline(cullPipeline);
+        cullPass.setBindGroup(0, cullBindGroup);
+        cullPass.dispatchWorkgroups(Math.ceil(FACE_TEXELS / 64), PROBE_LAYERS);
+        cullPass.end();
+
+        // Upload splat scene buffer (viewProj + cameraPos)
+        const splatSceneData = new Float32Array(20);
+        splatSceneData.set(viewProj, 0);
+        splatSceneData[16] = cx;
+        splatSceneData[17] = cy;
+        splatSceneData[18] = cz;
+        device.queue.writeBuffer(splatSceneBuffer, 0, splatSceneData);
+
+        // Display render pass
+        const displayPass = encoder.beginRenderPass({
+            colorAttachments: [
+                {
+                    view: colorView,
+                    clearValue: [0, 0, 0, 1],
+                    loadOp: "clear",
+                    storeOp: "store",
+                },
+            ],
+            depthStencilAttachment: {
+                view: depthView,
+                depthClearValue: 1,
+                depthLoadOp: "clear",
+                depthStoreOp: "store",
+            },
+        });
+
+        displayPass.setPipeline(backgroundPipeline);
+        displayPass.setBindGroup(0, displayBindGroup);
+        displayPass.draw(3);
+
+        displayPass.setPipeline(splatPipeline);
+        displayPass.setBindGroup(0, displayBindGroup);
+        displayPass.drawIndirect(indirectArgsBuffer, 0);
+
+        displayPass.end();
+
+    }
+
+    function encodeSmooth(encoder: GPUCommandEncoder, params: any, colorView: GPUTextureView, depthView: GPUTextureView, viewProj: Float32Array) {
+        bare = params.bare; if (params.far !== FAR) { FAR = params.far; proj = cubePerspective(NEAR, FAR); params.cut = true; }
+        const cam = params.cameraPos, { lights, fresh } = smoothFaces(encoder, params, viewProj), L = lightingParamsData, wg = Math.ceil(PROBE_SIZE / 8);
+        L.set([...cam, NEAR, ...params.sunDir, FAR, ...params.sunColor, params.shadowFade, ...params.ambient, 0, ...home!, 0, ...home!, 0], 0); lightingU32.set([1, params.pointLightCount, params.people, params.quality], 24); L.set(viewProj, 28); lightingU32.set([fresh, config.triCount, 1, 0], 44);
+        stand.forEach((q, f) => L.set([...q.at, q.cur < 0 ? 0 : 6 + 6 * q.cur + f], 48 + f * 4)); device.queue.writeBuffer(lightingParamsBuffer, 0, L);
+        lights.sort((a, b) => b[0] - a[0]); for (const eye of [false, true]) { const now = lights.filter((q) => q[0] < 6 === eye); if (!now.length) continue; const pass = encoder.beginComputePass({ label: eye ? "light eye" : "light standing" }); pass.setPipeline(lightingPipeline); for (const [l, half] of now) { pass.setBindGroup(0, faceLight[l][half > 0 ? 1 : 0]); pass.dispatchWorkgroups(wg, half < 0 ? wg : half ? wg - HALF / 8 : HALF / 8, 1); } pass.end(); }
+        if (fresh) { const pass = encoder.beginComputePass(); pass.setPipeline(edgeMaskPipeline); pass.setBindGroup(0, edgeMaskBindGroup); pass.dispatchWorkgroups(wg, wg, PROBE_LAYERS); pass.end(); }
+        probeData.fill(0); for (const k of [0, 1, 2]) { probeData.set(cam, k * 4); probeData.set([NEAR, FAR], 12 + k * 4); } let second = 0; stand.forEach((q, f) => { if (q.cur === 1) second |= 1 << f; }); probeData.set([63, second, 0, 1, 0, 0, 9, 0], 24); probeData.set(viewProj, 32);
+        eyes.forEach((q, f) => probeData.set([...q.at, q.born < 0 || count - q.born > 40 ? 0 : 1], 48 + f * 4));
+        stand.forEach((q, f) => { if (q.cur < 0) return; probeData.set([...q.at, q.fade < 1 ? Math.max(.001, q.fade) : 1], 72 + q.cur * 24 + f * 4); if (q.fade < 1) probeData.set([...(q as any).was, 1 + q.fade], 72 + (1 - q.cur) * 24 + f * 4); });
+        device.queue.writeBuffer(probeParamsBuffer, 0, probeData); show(encoder, viewProj, cam, colorView, depthView);
+    }
+
+    // The part of a cube face that the camera sees: null, or the picture points [x0, y0, x1, y1]. m = how much more than the view
+    const viewPlanes = (q: Float32Array, m: number, slack: number) => [[0, 1], [0, -1], [1, 1], [1, -1]].map(([a, sg]) => { const n = [0, 4, 8, 12].map((k) => q[k + 3] * (1 + m) + sg * q[k + a]); n[3] += slack; n.push(Math.abs(n[0]) + Math.abs(n[1]) + Math.abs(n[2])); return n; });
+    function seen(face: number, planes: number[][]): number[] | null {
+        const F = [[1, 0, 0, 0, -1, 0, 0, 0, -1], [-1, 0, 0, 0, -1, 0, 0, 0, 1], [0, 1, 0, 1, 0, 0, 0, 0, 1], [0, -1, 0, 1, 0, 0, 0, 0, -1], [0, 0, 1, 1, 0, 0, 0, -1, 0], [0, 0, -1, -1, 0, 0, 0, -1, 0]][face];
+        const at = [0, 1, 2]; // direction = F[0..2] + s * (own axis) + t * (own axis); written out per face, see texelDir
+        const S = face === 0 ? [0, 0, -1] : face === 1 ? [0, 0, 1] : face === 5 ? [-1, 0, 0] : [1, 0, 0], V2 = face === 2 ? [0, 0, 1] : face === 3 ? [0, 0, -1] : [0, -1, 0];
+        let poly = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        for (const n of planes) {
+            const c = at.reduce((q, k) => q + n[k] * F[k], 0), a = at.reduce((q, k) => q + n[k] * S[k], 0), b = at.reduce((q, k) => q + n[k] * V2[k], 0), f = (q: number[]) => c + a * q[0] + b * q[1], out: number[][] = [];
+            for (let i = 0; i < poly.length; i++) { const p = poly[i], q = poly[(i + 1) % poly.length], u = f(p), v = f(q); if (u >= 0) out.push(p); if ((u >= 0) !== (v >= 0)) { const t = u / (u - v); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); } }
+            poly = out; if (!poly.length) return null;
+        }
+        let x0 = 1, y0 = 1, x1 = -1, y1 = -1; for (const [x, y] of poly) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+        const lo = (v: number) => Math.max(0, Math.floor((v + 1) / 2 * PROBE_SIZE) - 2), hi = (v: number) => Math.min(PROBE_SIZE, Math.ceil((v + 1) / 2 * PROBE_SIZE) + 2); return [lo(x0), lo(y0), hi(x1), hi(y1)];
+    }
+    // place of a face: uniforms and trees
+    function setFace(layer: number, face: number, [ox, oy, oz]: number[], used: number, lists: any[], view: number[][] | null) {
+        const { dir, up } = SLICE_TARGETS[face], vp = multiply(proj, lookAt(ox, oy, oz, ox + dir[0], oy + dir[1], oz + dir[2], up[0], up[1], up[2])), planes = extractFrustumPlanes(vp);
+        used = pickTrees(lists[layer] = [], used, face, ox, oy, oz, FAR, view); for (const k of [1, 5, 9, 13]) vp[k] *= -1;
+        faceUniformData.set(vp, 0); faceUniformData.set([ox, oy, oz, NEAR, 0, 0, 0, FAR], 16); device.queue.writeBuffer(faceUniformBuffers[layer], 0, faceUniformData); return { planes, used };
+    }
+    const order: any[] = [];
+    function drawFace(encoder: GPUCommandEncoder, layer: number, i: number, [ox, oy, oz]: number[], planes: number[][], list: any[], eye: boolean, rect: number[] | null, view: number[][] | null) {
+        const at = (view: GPUTextureView, clearValue: number[]) => ({ view, clearValue, loadOp: "clear" as const, storeOp: "store" as const });
+        const pass = encoder.beginRenderPass({ colorAttachments: [at(faceViews.albedo[layer], [0, 0, 0, 0]), at(faceViews.normal[layer], [0.5, 0.5, 0, 0]), at(faceViews.radial[layer], [1, 0, 0, 0]), at(faceViews.eid[layer], [0, 0, 0, 0])], depthStencilAttachment: { view: faceViews.depth, depthClearValue: 0, depthLoadOp: "clear", depthStoreOp: "discard" } });
+        if (rect) pass.setScissorRect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+        const thick = bare && config.snow.on, { personPipeline, planePipeline, shellPipeline, solidPipeline, treePipeline, moverPipeline, snowPipeline } = thick ? config.snow.pipes : plain;
+        pass.setBindGroup(0, faceBindGroups[layer]); pass.setBindGroup(1, thick ? snowGroup(config.snow.cur) : plainGroup); pass.setPipeline(solidPipeline); pass.setVertexBuffer(0, config.vertexBuffer); pass.setIndexBuffer(config.indexBuffer, "uint32");
+        let from = 0, count = 0; const flush = () => { if (count) pass.drawIndexed(count, 1, from); count = 0; }, add = (f: number, n: number) => { if (!n) return; if (count && from + count === f) count += n; else { flush(); from = f; count = n; } };
+        order.length = 0; for (const c of world.chunks) {
+            const dx = Math.max(c.min[0] - ox, 0, ox - c.max[0]), dy = Math.max(c.min[1] - oy, 0, oy - c.max[1]), dz = Math.max(c.min[2] - oz, 0, oz - c.max[2]), d = Math.max(dx, dy, dz); if (d > FAR) continue;
+            let out = false; const hidden = (q: number[][]) => { for (const [a, b, e, f] of q) if (a * (a >= 0 ? c.max[0] : c.min[0]) + b * (b >= 0 ? c.max[1] : c.min[1]) + e * (e >= 0 ? c.max[2] : c.min[2]) + f < 0) return true; return false; }; out = hidden(planes) || view !== null && hidden(view);
+            if (!out) order.push([d, c]);
+        }
+        order.sort((a, b) => a[0] - b[0]); // near ones first: what stands behind them is not coloured in vain
+        for (const [d, c] of order) { add(c.b0, c.bn); if (d < DETAIL) add(c.s0, c.sn); } for (const [d, c] of order) if (c.gn && d < (config.smooth ? 36 : 60)) add(c.g0, c.gn); flush();
+        pass.setPipeline(treePipeline); pass.setVertexBuffer(0, config.leafVertexBuffer); pass.setIndexBuffer(config.leafIndexBuffer, "uint32"); pass.setVertexBuffer(1, instanceBuffer);
+        for (const [m, first, n] of list) { const t = config.treeMeshes[m]; pass.drawIndexed(t.count, n, t.first, t.base, first); }
+        if (thick && config.snow.cur.tiles.length) { // snow on things, tile by tile
+            const t = config.snow.cur.tiles; pass.setPipeline(snowPipeline); pass.setVertexBuffer(0, config.snow.cur.cells); let from = 0, n = 0;
+            for (let k = 0; k < t.length; k += 8) { let out = false; for (const q of view ? [planes, view] : [planes]) for (const [a, b, e, f] of q) if (a * t[k + (a >= 0 ? 5 : 2)] + b * t[k + (b >= 0 ? 6 : 3)] + e * t[k + (e >= 0 ? 7 : 4)] + f < 0) out = true; if (out) continue; if (n && from + n === t[k]) n += t[k + 1]; else { if (n) pass.draw(6, n, 0, from); from = t[k]; n = t[k + 1]; } } if (n) pass.draw(6, n, 0, from);
+        }
+        if (eye && config.movers.count) { pass.setPipeline(moverPipeline); pass.setVertexBuffer(0, config.movers.buffer); pass.draw(36, config.movers.count); }
+        if (eye && config.folk.draws.length) {
+            const q = config.folk; pass.setPipeline(personPipeline); pass.setBindGroup(2, q.group); pass.setVertexBuffer(1, q.instances);
+            for (const [l, first, n] of q.draws) { pass.setVertexBuffer(0, q.data, l.v, l.nv * 20); pass.setIndexBuffer(q.data, "uint16", l.i, l.ni * 2); pass.drawIndexed(l.ni, n, 0, 0, first); }
+        }
+        if (i !== 2) { if (oy < 60 && !thick) { pass.setPipeline(shellPipeline); const grass = (k: number) => { if (config.smooth) for (let j = 1; j < 8; j += 2) pass.draw(6, 1, 0, 8 * k + j); else pass.draw(6, 8, 0, 8 * k); }; grass(0); world.levels.forEach((d: number, k: number) => { if (oy > -d && oy < 40 - d) grass(k + 1); }); } pass.setPipeline(planePipeline); pass.draw(6); world.levels.forEach((d: number, k: number) => { if (oy > -d) pass.draw(6, 1, 0, k + 1); }); }
+        pass.end();
+    }
+
+    // Smooth mode, for slow graphics cards: the whole scene is not drawn anew for every picture. A few faces per picture are drawn and lit, everything shown before stays where it is in the campus.
+    // Layers 0-5: faces drawn from the eye, for what the standing ones do not see, people, moving water. 6-11 and 12-17: two sets of standing faces; a new one gets ready in the free set and then fades in.
+    const stand = Array.from({ length: 6 }, () => ({ cur: -1, at: [0, 0, 0], ver: -1, lit: -1, fade: 1, next: -1, stage: 0, nat: [0, 0, 0] })), eyes = Array.from({ length: 6 }, () => ({ born: -1, at: [0, 0, 0] })), smooth = { budget: config.budget || 1, step: 1.6 }; // step = metres between two places of the standing faces
+    let turn = 0, count = 0, home: number[] | null = null, gver = 0, lver = 0;
+    function smoothFaces(encoder: GPUCommandEncoder, params: any, viewProj: Float32Array) {
+        const cam = params.cameraPos, tight = viewPlanes(viewProj, .08, .05), wide = viewPlanes(viewProj, .35, .3), broad = viewPlanes(viewProj, 1.2, .3), step = Math.max(smooth.step, params.step * .8); count++;
+        if (params.redraw) gver++; if (params.redraw || params.relight) lver++;
+        if (params.cut) { home = null; for (const q of stand) { q.cur = q.next = -1; q.fade = 1; } for (const q of eyes) q.born = -1; }
+        if (!home || Math.max(Math.abs(home[0] - cam[0]), Math.abs(home[1] - cam[1]), Math.abs(home[2] - cam[2])) > step) home = [cam[0], cam[1], cam[2]];
+        for (const q of stand) if (q.fade < 1) q.fade = Math.min(1, q.fade + (params.dt || 1 / 40) / .22);
+        const vis = [0, 1, 2, 3, 4, 5].map((f) => seen(f, tight) !== null), near = [0, 1, 2, 3, 4, 5].map((f) => vis[f] || seen(f, broad) !== null), rects = [0, 1, 2, 3, 4, 5].map((f) => seen(f, wide));
+        const draws: any[] = [], lights: any[] = [], lists: any[] = new Array(PROBE_LAYERS); let used = 0, fresh = 0;
+        const place = (l: number, at: number[]) => { const o = new Float32Array([at[0], at[1], at[2], 0]); for (const b of facePart[l]) device.queue.writeBuffer(b, 16, o); };
+        const draw = (l: number, f: number, at: number[], view: number[][] | null, rect: number[] | null) => { const q = setFace(l, f, at, used, lists, view); used = q.used; fresh |= 1 << l; place(l, at); draws.push([l, f, at, q.planes, rect, view]); };
+        const flip = (q: any, f: number) => { const first = q.cur < 0; q.cur = q.next; q.next = -1; q.was = q.at; q.at = q.nat; q.fade = first || params.cut ? 1 : 0; };
+        // nothing to show yet in this direction, or something seen from far away: at once
+        for (let f = 0; f < 6; f++) { const q = stand[f]; if (vis[f] && (q.cur < 0 || q.next < 0 && Math.max(Math.abs(q.at[0] - home[0]), Math.abs(q.at[1] - home[1]), Math.abs(q.at[2] - home[2])) > Math.max(9, step * 4))) { q.cur = -1; const l = 6 + f; draw(l, f, home, null, null); lights.push([l, -1]); q.next = 0; q.nat = home; q.ver = gver; q.lit = lver; q.stage = 0; flip(q, f); } }
+        const lively = [1, 1, 1, 1, 1, 1], F2: Float32Array = params.folk; for (let i = 0; i < Math.min(8, params.people); i++) { const x = F2[i * 4] - cam[0], y = F2[i * 4 + 2] - .8 - cam[1], z = F2[i * 4 + 1] - cam[2], a = Math.abs(x), b = Math.abs(y), c = Math.abs(z); lively[a >= b && a >= c ? (x > 0 ? 0 : 1) : b >= c ? (y > 0 ? 2 : 3) : z > 0 ? 4 : 5] = 2.2; } // faces with people close by come more often
+        const eyeJob = () => { let b = -1, best = 0; for (let f = 0; f < 6; f++) if (rects[f] && eyes[f].born < count) { const w = (count - eyes[f].born) * lively[f]; if (w > best) { best = w; b = f; } } if (b < 0) return 0; eyes[b].born = count; eyes[b].at = [cam[0], cam[1], cam[2]]; draw(b, b, eyes[b].at, wide, rects[b]); lights.push([b, -1]); return 1.2; };
+        const standJob = () => {
+            for (let f = 0; f < 6; f++) { const q = stand[f]; if (q.next >= 0 && q.stage < 3) { lights.push([6 + 6 * q.next + f, q.stage - 1]); if (++q.stage === 3) flip(q, f); return 1; } }
+            let b = -1, best = 0; for (let f = 0; f < 6; f++) { const q = stand[f]; if (q.fade < 1 || q.next >= 0) continue; const off = Math.max(Math.abs(q.at[0] - home![0]), Math.abs(q.at[1] - home![1]), Math.abs(q.at[2] - home![2])), old = q.cur < 0 || q.ver !== gver || off > .01; const w = (old ? 4 : q.lit !== lver ? 1.5 : 0) * (vis[f] ? 4 : near[f] ? 2 : 1); if (w > best) { best = w; b = f; } }
+            if (b < 0 || !vis[b] && best < 8 && turn % 6) return 0; const q = stand[b], old = q.cur < 0 || q.ver !== gver || Math.max(Math.abs(q.at[0] - home![0]), Math.abs(q.at[1] - home![1]), Math.abs(q.at[2] - home![2])) > .01;
+            if (!old) { lights.push([6 + 6 * q.cur + b, -1]); q.lit = lver; return 2; } // only the light has changed
+            q.next = q.cur === 0 ? 1 : 0; q.nat = home!; q.ver = gver; q.lit = lver; q.stage = 1; draw(6 + 6 * q.next + b, b, home!, null, null); return 1;
+        };
+        for (let left = smooth.budget + (turn % 2 ? .01 : 0), idle = 0, n = 0; left > 0 && idle < 2 && n < 24; n++) { const c = turn++ % 2 ? standJob() : eyeJob(); if (c) { left -= c; idle = 0; } else idle++; }
+        if (used) device.queue.writeBuffer(instanceBuffer, 0, instances, 0, used);
+        for (const [l, f, at, planes, rect, view] of draws) drawFace(encoder, l, f, at, planes, lists[l], l < 6, rect, view);
+        return { lights, fresh };
+    }
+
     return {
-        invalidate() { drawn[1] = drawn[2] = 0; },
+        invalidate() { drawn[1] = drawn[2] = 0; gver++; },
+        smooth, get faces() { return { stand, eyes, count }; },
         encode(encoder, params, colorView, depthView, viewProj) {
-            const [cx, cy, cz] = params.cameraPos; bare = params.bare;
+            if (config.smooth) return encodeSmooth(encoder, params, colorView, depthView, viewProj);
+            const [cx, cy, cz] = params.cameraPos; bare = params.bare; if (params.relight) params.redraw = true;
             if (params.far !== FAR) { FAR = params.far; proj = cubePerspective(NEAR, FAR); drawn[1] = drawn[2] = 0; }
             if (params.step !== GRID_STEP || params.cut) { GRID_STEP = params.step; ts.origin[0] = NaN; ts.blending = false; ts.fadeT = 0; drawn[1] = drawn[2] = 0; probeFrame = 0; }
 
@@ -1228,7 +1445,7 @@ export function createSplat(config: any): SplatEncoder {
             const still = !crossfading && probeFrame > 3 && probeFrame % 2 === 1 && !params.redraw && !params.cut;
             const activeProbes = 1 | (even && !still ? 1 << gridSlot : 0) | (crossfading && (probeFrame === 0 || !even) ? 1 << prevSlot : 0);
 
-            const eyeMask = computeViewFaceMask(viewProj, EYE_MARGIN);
+            const viewP = viewPlanes(viewProj, .2, .15), rects = [0, 1, 2, 3, 4, 5].map((f) => seen(f, viewP)); let eyeMask = computeViewFaceMask(viewProj, EYE_MARGIN); rects.forEach((q, f) => { if (!q) eyeMask &= ~(1 << f); });
             const gridMask = computeViewFaceMask(viewProj, GRID_MARGIN);
             const prevMask = crossfading ? gridMask : 0;
             const masks = [eyeMask, 0, 0]; masks[gridSlot] = gridMask; masks[prevSlot] = prevMask;
@@ -1251,35 +1468,7 @@ export function createSplat(config: any): SplatEncoder {
 
                 for (let i = 0; i < 6; i++) {
                     if (!(mask & (1 << i))) continue;
-                    const { dir, up } = SLICE_TARGETS[i];
-                    const view = lookAt(
-                        ox,
-                        oy,
-                        oz,
-                        ox + dir[0],
-                        oy + dir[1],
-                        oz + dir[2],
-                        up[0],
-                        up[1],
-                        up[2],
-                    );
-                    const vp = multiply(proj, view);
-                    facePlanes[base + i] = extractFrustumPlanes(vp); fresh |= 1 << (base + i);
-                    used = pickTrees(lists[base + i] = [], used, i, ox, oy, oz, FAR);
-                    vp[1] *= -1;
-                    vp[5] *= -1;
-                    vp[9] *= -1;
-                    vp[13] *= -1;
-                    faceUniformData.set(vp, 0);
-                    faceUniformData[16] = ox;
-                    faceUniformData[17] = oy;
-                    faceUniformData[18] = oz;
-                    faceUniformData[19] = NEAR;
-                    faceUniformData[20] = 0;
-                    faceUniformData[21] = 0;
-                    faceUniformData[22] = 0;
-                    faceUniformData[23] = FAR;
-                    device.queue.writeBuffer(faceUniformBuffers[base + i], 0, faceUniformData);
+                    const q = setFace(base + i, i, [ox, oy, oz], used, lists, p === PROBE_EYE ? viewP : null); facePlanes[base + i] = q.planes; used = q.used; fresh |= 1 << (base + i);
                 }
             }
 
@@ -1294,64 +1483,7 @@ export function createSplat(config: any): SplatEncoder {
                 for (let i = 0; i < 6; i++) {
                     if (!(mask & (1 << i))) continue;
                     const layer = base + i;
-                    const planes = facePlanes[layer]!;
-
-                    const pass = encoder.beginRenderPass({
-                        colorAttachments: [
-                            {
-                                view: faceViews.albedo[layer],
-                                clearValue: [0, 0, 0, 0],
-                                loadOp: "clear",
-                                storeOp: "store",
-                            },
-                            {
-                                view: faceViews.normal[layer],
-                                clearValue: [0.5, 0.5, 0, 0],
-                                loadOp: "clear",
-                                storeOp: "store",
-                            },
-                            {
-                                view: faceViews.radial[layer],
-                                clearValue: [1, 0, 0, 0],
-                                loadOp: "clear",
-                                storeOp: "store",
-                            },
-                            {
-                                view: faceViews.eid[layer],
-                                clearValue: [0, 0, 0, 0],
-                                loadOp: "clear",
-                                storeOp: "store",
-                            },
-                        ],
-                        depthStencilAttachment: {
-                            view: faceViews.depth[layer],
-                            depthClearValue: 0,
-                            depthLoadOp: "clear",
-                            depthStoreOp: "discard",
-                        },
-                    });
-
-                    const [ox, oy, oz] = origins[p];
-                    pass.setBindGroup(0, faceBindGroups[layer]); pass.setBindGroup(1, worldBindGroup);
-                    pass.setPipeline(solidPipeline); pass.setVertexBuffer(0, config.vertexBuffer); pass.setIndexBuffer(config.indexBuffer, "uint32");
-                    const blades: any[] = []; let from = 0, count = 0; const flush = () => { if (count) pass.drawIndexed(count, 1, from); count = 0; }, add = (f: number, n: number) => { if (!n) return; if (count && from + count === f) count += n; else { flush(); from = f; count = n; } };
-                    for (const c of world.chunks) {
-                        const dx = Math.max(c.min[0] - ox, 0, ox - c.max[0]), dy = Math.max(c.min[1] - oy, 0, oy - c.max[1]), dz = Math.max(c.min[2] - oz, 0, oz - c.max[2]), d = Math.max(dx, dy, dz); if (d > FAR) continue;
-                        let out = false; for (const [a, b, e, f] of planes) if (a * (a >= 0 ? c.max[0] : c.min[0]) + b * (b >= 0 ? c.max[1] : c.min[1]) + e * (e >= 0 ? c.max[2] : c.min[2]) + f < 0) { out = true; break; }
-                        if (out) continue; add(c.b0, c.bn); if (d < DETAIL) add(c.s0, c.sn); if (c.gn && d < 60) blades.push(c);
-                    }
-                    for (const c of blades) add(c.g0, c.gn);
-                    flush();
-                    pass.setPipeline(treePipeline); pass.setVertexBuffer(0, config.leafVertexBuffer); pass.setIndexBuffer(config.leafIndexBuffer, "uint32"); pass.setVertexBuffer(1, instanceBuffer);
-                    for (const [m, first, n] of lists[layer]) { const t = config.treeMeshes[m]; pass.drawIndexed(t.count, n, t.first, t.base, first); }
-                    if (p === PROBE_EYE && config.movers.count) { pass.setPipeline(moverPipeline); pass.setVertexBuffer(0, config.movers.buffer); pass.draw(36, config.movers.count); }
-                    if (p === PROBE_EYE && config.folk.draws.length) {
-                        const q = config.folk; pass.setPipeline(personPipeline); pass.setBindGroup(2, q.group); pass.setVertexBuffer(1, q.instances);
-                        for (const [l, first, n] of q.draws) { pass.setVertexBuffer(0, q.data, l.v, l.nv * 20); pass.setIndexBuffer(q.data, "uint16", l.i, l.ni * 2); pass.drawIndexed(l.ni, n, 0, 0, first); }
-                    }
-                    if (i !== 2) { if (oy < 60) { pass.setPipeline(shellPipeline); pass.draw(6, 8); world.levels.forEach((d: number, k: number) => { if (oy > -d && oy < 40 - d) pass.draw(6, 8, 0, 8 * k + 8); }); } pass.setPipeline(planePipeline); pass.draw(6); world.levels.forEach((d: number, k: number) => { if (oy > -d) pass.draw(6, 1, 0, k + 1); }); }
-
-                    pass.end();
+                    drawFace(encoder, layer, i, origins[p], facePlanes[layer]!, lists[layer], p === PROBE_EYE, p === PROBE_EYE ? rects[i] : null, p === PROBE_EYE ? viewP : null);
                     drawn[p] |= 1 << i;
                 }
             }
@@ -1414,54 +1546,10 @@ export function createSplat(config: any): SplatEncoder {
             probeData[26] = masks[2] & litMasks[2];
             probeData[28] = 0; // mode 0
             probeData[29] = fadeT;
-            probeData[30] = crossfading ? prevSlot : 9;
+            probeData[30] = crossfading ? prevSlot : 9; probeData.set(viewProj, 32); for (let l = 0; l < 18; l++) probeData.set([...origins[Math.floor(l / 6)], 1], 48 + l * 4);
             device.queue.writeBuffer(probeParamsBuffer, 0, probeData);
 
-            // Reset indirect args and run cull
-            indirectData[1] = 0;
-            device.queue.writeBuffer(indirectArgsBuffer, 0, indirectData);
-
-            const cullPass = encoder.beginComputePass();
-            cullPass.setPipeline(cullPipeline);
-            cullPass.setBindGroup(0, cullBindGroup);
-            cullPass.dispatchWorkgroups(Math.ceil(FACE_TEXELS / 64), PROBE_LAYERS);
-            cullPass.end();
-
-            // Upload splat scene buffer (viewProj + cameraPos)
-            const splatSceneData = new Float32Array(20);
-            splatSceneData.set(viewProj, 0);
-            splatSceneData[16] = cx;
-            splatSceneData[17] = cy;
-            splatSceneData[18] = cz;
-            device.queue.writeBuffer(splatSceneBuffer, 0, splatSceneData);
-
-            // Display render pass
-            const displayPass = encoder.beginRenderPass({
-                colorAttachments: [
-                    {
-                        view: colorView,
-                        clearValue: [0, 0, 0, 1],
-                        loadOp: "clear",
-                        storeOp: "store",
-                    },
-                ],
-                depthStencilAttachment: {
-                    view: depthView,
-                    depthClearValue: 1,
-                    depthLoadOp: "clear",
-                    depthStoreOp: "store",
-                },
-            });
-
-            displayPass.setPipeline(backgroundPipeline);
-            displayPass.setBindGroup(0, displayBindGroup);
-            displayPass.draw(3);
-
-            displayPass.setPipeline(splatPipeline);
-            displayPass.setBindGroup(0, displayBindGroup);
-            displayPass.drawIndirect(indirectArgsBuffer, 0);
-
-            displayPass.end();
+            show(encoder, viewProj, params.cameraPos, colorView, depthView);
 
             probeFrame++;
         },
@@ -1473,7 +1561,7 @@ export function createSplat(config: any): SplatEncoder {
             probeEid.destroy();
             probeDepth.destroy();
             probeLit.destroy();
-            for (const buf of faceUniformBuffers) buf.destroy();
+            for (const buf of faceUniformBuffers) buf.destroy(); for (const b of [...partBuffers, ...facePart.flat()]) b.destroy(); instanceBuffer.destroy();
             probeParamsBuffer.destroy();
             indirectArgsBuffer.destroy();
             visibilityBuffer.destroy();

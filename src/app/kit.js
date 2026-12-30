@@ -1,6 +1,12 @@
 // Parts for buildings that are rebuilt from photos. Everything is in metres; a place on the map is [u, v] (see world.js: x = u, z = -v), y = height above the ground.
 const hex = s => typeof s === 'number' ? s : parseInt(s.length === 4 ? [...s.slice(1)].map(c => c + c).join('') : s.slice(1), 16), rgb01 = s => { const c = hex(s); return [c >> 16, c >> 8 & 255, c & 255].map(v => v / 255); };
 
+// what lies inside an outline, row by row: the places where the outline crosses the row; a point is inside if an odd number of them lie to the right of it
+const span = p => { let a = 1e9, b = -1e9, c = 1e9, d = -1e9; for (const [u, v] of p) { a = Math.min(a, u); b = Math.max(b, u); c = Math.min(c, v); d = Math.max(d, v); } return [a, b, c, d]; };
+const cuts = (p, y) => { const l = []; for (let i = 0, j = p.length - 1; i < p.length; j = i++) if ((p[i][1] > y) !== (p[j][1] > y)) l.push((p[j][0] - p[i][0]) * (y - p[i][1]) / (p[j][1] - p[i][1]) + p[i][0]); return l; };
+const odd = (l, x) => { let c = false; for (let i = 0; i < l.length; i++) if (x < l[i]) c = !c; return c; };
+export const spot = (i, j) => (i + 8192) * 16384 + j + 8192; // key of a square of 0.25 m
+
 export function makeKit(W, order) {
   const { M, m, loft, signs, styles, earcut } = W; let count = 0;
   const solid = (x, z, w, d, y0, y1, ...o) => W.solid(x, z, w, d, y0 + m.oy, y1 + m.oy, ...o), deck = { get: k => { const h = W.deck.get(k); return h === undefined ? h : h - m.oy; }, set: (k, h) => W.deck.set(k, h + m.oy) };
@@ -57,7 +63,7 @@ export function makeKit(W, order) {
       if (rail) for (const s of rail.at) for (let i = 0; i <= n; i += rail.every || 4) { const o = out + i * run, y = top - i * rise, p = F.at(s, o); m.box(p[0], Math.max(0, y), -p[1], .05, .95, .05, rail.mat, F.yaw, 1); if (i + (rail.every || 4) <= n) { const j = rail.every || 4, y2 = top - (i + j) * rise, A = F.P(s - .03, y + .95, o), B = F.P(s + .03, y + .95, o), C = F.P(s + .03, y2 + .95, o + j * run), D = F.P(s - .03, y2 + .95, o + j * run); m.quad(D, C, B, A, [0, 1, 0], null, rail.mat, 1); m.quad(...[D, C, B, A].map(q => [q[0], q[1] - .05, q[2]]).reverse(), [0, -1, 0], null, rail.mat, 1); for (const [p, q, e] of [[A, D, -1], [C, B, 1]]) m.quad(p, q, [q[0], q[1] - .05, q[2]], [p[0], p[1] - .05, p[2]], [F.dx * e, 0, F.dz * e], null, rail.mat, 1); } }
     },
     // a raised floor people can stand on (0.25 m raster)
-    floor(F, s0, s1, o0, o1, y) { for (let s = s0 + .06; s < s1; s += .12) for (let o = o0 + .06; o < o1; o += .12) { const p = F.P(s, 0, o), i = Math.floor(p[0] * 4) + ',' + Math.floor(p[2] * 4), h = typeof y === 'function' ? y(o, s) : y; if (!(deck.get(i) > h)) deck.set(i, h); } },
+    floor(F, s0, s1, o0, o1, y) { for (let s = s0 + .06; s < s1; s += .12) for (let o = o0 + .06; o < o1; o += .12) { const p = F.P(s, 0, o), i = spot(Math.floor(p[0] * 4), Math.floor(p[2] * 4)), h = typeof y === 'function' ? y(o, s) : y; if (!(deck.get(i) > h)) deck.set(i, h); } },
 
     // any flat piece, corners [u, v, y] counter-clockwise as seen from its front
     poly(pts, mat, small = 0) { const q = pts.map(p => [p[0], p[2], -p[1]]), n = [0, 0, 0]; q.forEach((a, i) => { const b = q[(i + 1) % q.length]; n[0] += (a[1] - b[1]) * (a[2] + b[2]); n[1] += (a[2] - b[2]) * (a[0] + b[0]); n[2] += (a[0] - b[0]) * (a[1] + b[1]); }); const l = Math.hypot(...n) || 1; n.forEach((v, i) => n[i] = v / l); const t = Math.hypot(n[0], n[2]) || 1, uv = p => Math.abs(n[1]) > .7 ? [p[0], p[2]] : [(p[0] * n[2] - p[2] * n[0]) / t, p[1]]; if (q.length === 4) return m.quad(...q, n, q.flatMap(uv), mat, small); for (let i = 1; i + 1 < q.length; i++) { const r = [q[0], q[i], q[i + 1]]; m.tri(...r, n, r.flatMap(uv), mat); } },
@@ -99,14 +105,25 @@ export function makeKit(W, order) {
     light(u, v, y, range = 19) { W.addLight(u, y + m.oy, -v, range); }, raise(h, fn) { const o = m.oy; m.oy += h; fn(); m.oy = o; }, // warm light at night
     solid(u, v, w, d, y0, y1, yaw = 0) { solid(u, -v, w, d, y0, y1, yaw); },
     // height people stand on inside an outline (0.25 m raster); y = number or (u, v) => number
-    deck(pts, y, over) { const us = pts.map(p => p[0]), vs = pts.map(p => p[1]); for (let i = Math.floor(Math.min(...us) * 4); i <= Math.max(...us) * 4; i++) for (let j = Math.floor(-Math.max(...vs) * 4); j <= -Math.min(...vs) * 4; j++) { const u = (i + .5) / 4, v = -(j + .5) / 4; let c = false; for (let a = 0, b = pts.length - 1; a < pts.length; b = a++) if ((pts[a][1] > v) !== (pts[b][1] > v) && u < (pts[b][0] - pts[a][0]) * (v - pts[a][1]) / (pts[b][1] - pts[a][1]) + pts[a][0]) c = !c; if (!c) continue; const k = i + ',' + j, h = (typeof y === 'function' ? y(u, v) : y) + (over ? m.oy : 0); if (over) { const l = loft.get(k); if (!l) loft.set(k, [h]); else if (!l.includes(h)) l.push(h); } else if (!(deck.get(k) > h)) deck.set(k, h); } },
+    deck(pts, y, over) {
+      const [u0, u1, v0, v1] = span(pts), j0 = Math.floor(-v1 * 4), rows = []; for (let j = j0; j <= -v0 * 4; j++) rows.push(cuts(pts, -(j + .5) / 4));
+      for (let i = Math.floor(u0 * 4); i <= u1 * 4; i++) for (let n = 0; n < rows.length; n++) {
+        const u = (i + .5) / 4; if (!odd(rows[n], u)) continue; const j = j0 + n, k = spot(i, j), h = (typeof y === 'function' ? y(u, -(j + .5) / 4) : y) + (over ? m.oy : 0);
+        if (over) { const l = loft.get(k); if (!l) loft.set(k, [h]); else if (!l.includes(h)) l.push(h); } else if (!(deck.get(k) > h)) deck.set(k, h);
+      }
+    },
 
     // raised letters: centre s, middle height y, letter height h
     text(F, s, y, h, words, { color = '#c9a24a', font = '"SimHei","Microsoft YaHei",sans-serif', weight = 'bold', out = .06, gap = 1.12, board, whole, up } = {}) { const w = up ? h : [...words].length * h * gap, g = { words, color, font, weight, gap, whole, up }; if (up) h *= [...words].length * gap; signs.push(g); g.quad = m.n; const P = (a, b) => F.P(a, b, out); m.quad(P(s - w / 2, y - h / 2), P(s + w / 2, y - h / 2), P(s + w / 2, y + h / 2), P(s - w / 2, y + h / 2), [F.nx, 0, F.nz], [0, 1, 1, 1, 1, 0, 0, 0], M.TEXT, 0); if (board) k.bar(F, s - w / 2 - h * .3, s + w / 2 + h * .3, y - h * .75, y + h * .75, out - .02, board); return w; },
 
     // ground class inside an outline (numbers in palette.js), and the height people stand on (whole metres raster, half-metre steps)
-    ground(poly, cls, only) { const inside = (x, y) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) if ((poly[i][1] > y) !== (poly[j][1] > y) && x < (poly[j][0] - poly[i][0]) * (y - poly[i][1]) / (poly[j][1] - poly[i][1]) + poly[i][0]) c = !c; return c; }, us = poly.map(p => p[0]), vs = poly.map(p => p[1]), each = (K, set, now) => { for (let j = Math.floor((W.V1 - Math.max(...vs)) * K); j <= (W.V1 - Math.min(...vs)) * K; j++) for (let i = Math.floor((Math.min(...us) - W.U0) * K); i <= (Math.max(...us) - W.U0) * K; i++) if (i >= 0 && j >= 0 && i < W.W * K && j < W.H * K && inside((i + .5) / K + W.U0, W.V1 - (j + .5) / K) && (!only || only.includes(now(j * W.W * K + i)))) set(j * W.W * K + i, cls); }; each(W.K, W.setFine, W.fineAt); each(1, W.setGround, W.groundAt); }, // only: paint just over these kinds of ground
-    height(poly, y) { const us = poly.map(p => p[0]), vs = poly.map(p => p[1]); for (let v = Math.floor(Math.min(...vs)); v < Math.max(...vs); v++) for (let u = Math.floor(Math.min(...us)); u < Math.max(...us); u++) { const j = Math.floor(W.V1 - v - .5), i = Math.floor(u + .5 - W.U0); let c = false; for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) if ((poly[a][1] > v + .5) !== (poly[b][1] > v + .5) && u + .5 < (poly[b][0] - poly[a][0]) * (v + .5 - poly[a][1]) / (poly[b][1] - poly[a][1]) + poly[a][0]) c = !c; if (c) W.setHeight(j * W.W + i, Math.round(y * 2)); } },
+    ground(poly, cls, only) {
+      const [u0, u1, v0, v1] = span(poly), each = (K, set, now) => {
+        const X = W.W * K, i0 = Math.max(0, Math.floor((u0 - W.U0) * K)), i1 = Math.min(X - 1, Math.floor((u1 - W.U0) * K));
+        for (let j = Math.max(0, Math.floor((W.V1 - v1) * K)); j <= (W.V1 - v0) * K && j < W.H * K; j++) { const row = cuts(poly, W.V1 - (j + .5) / K); if (row.length) for (let i = i0; i <= i1; i++) if (odd(row, (i + .5) / K + W.U0) && (!only || only.includes(now(j * X + i)))) set(j * X + i, cls); }
+      }; each(W.K, W.setFine, W.fineAt); each(1, W.setGround, W.groundAt);
+    }, // only: paint just over these kinds of ground
+    height(poly, y) { const [u0, u1, v0, v1] = span(poly); for (let v = Math.floor(v0); v < v1; v++) { const row = cuts(poly, v + .5), j = Math.floor(W.V1 - v - .5); for (let u = Math.floor(u0); u < u1; u++) if (odd(row, u + .5)) W.setHeight(j * W.W + Math.floor(u + .5 - W.U0), Math.round(y * 2)); } },
   };
   return k;
 }

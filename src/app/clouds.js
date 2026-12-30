@@ -73,20 +73,21 @@ fn dens(p: vec3f, h: f32, w: vec2f, fine: bool) -> f32 { // flat below, heaped a
     textureStore(out, vec2u(id.x, y), clamp(o, vec4f(0.0), vec4f(1.0)));
 }`;
 
-export function createClouds(device, W = 2048) {
+export const prepareClouds = device => Promise.all([NOISE, BAKE].map(code => device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code }) } })));
+export function createClouds(device, pipes, W = 2048) {
   const H = W / 4, T = GPUTextureUsage, B = GPUBufferUsage, C = GPUShaderStage.COMPUTE;
   const noise = device.createTexture({ size: [N, N, N], dimension: '3d', format: 'rgba8unorm', usage: T.STORAGE_BINDING | T.TEXTURE_BINDING }), back = device.createTexture({ size: [W, H], format: 'rgba8unorm', usage: T.STORAGE_BINDING | T.COPY_SRC }), front = device.createTexture({ size: [W, H], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST });
   const smp = device.createSampler({ addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat', magFilter: 'linear', minFilter: 'linear' }), sampler = device.createSampler({ addressModeU: 'repeat', addressModeV: 'clamp-to-edge', magFilter: 'linear', minFilter: 'linear' }), ub = device.createBuffer({ size: 112, usage: B.UNIFORM | B.COPY_DST });
-  const pn = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code: NOISE }) } }), pb = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code: BAKE }) } });
+  const [pn, pb] = pipes;
   const gn = device.createBindGroup({ layout: pn.getBindGroupLayout(0), entries: [{ binding: 0, resource: noise.createView() }] }), gb = device.createBindGroup({ layout: pb.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ub } }, { binding: 1, resource: noise.createView() }, { binding: 2, resource: smp }, { binding: 3, resource: back.createView() }] });
   const f = new Float32Array(28), u = new Uint32Array(f.buffer); let ready = false, row = H, shown = null;
   return {
-    view: front.createView(), sampler, get size() { return [W, H]; }, forget() { shown = null; },
+    view: front.createView(), sampler, get size() { return [W, H]; }, drop() { for (const t of [noise, back, front, ub]) t.destroy(); }, forget() { shown = null; },
     // s = { sun, cover, lit, high, low, far, air, wind, thin }; one round takes about a second, a jump of the sun or of the season is worked out at once
     encode(enc, s) {
       const pass = enc.beginComputePass(); if (!ready) { pass.setPipeline(pn); pass.setBindGroup(0, gn); pass.dispatchWorkgroups(N / 4, N / 4, N / 4); ready = true; }
       const jump = !shown || Math.hypot(...s.sun.map((v, i) => v - shown.sun[i])) > .09 || shown.cover !== s.cover || Math.abs(shown.lit[0] - s.lit[0]) + Math.abs(shown.low[2] - s.low[2]) > .08; if (jump || row >= H) { row = 0; shown = s; const g = q => q.map(x => Math.min(1, x / GAIN)); f.set([...s.sun, s.cover, ...g(s.lit), 0, ...g(s.high), 0, ...g(s.low), 0, ...g(s.far), s.air, ...s.wind, s.thin, 0]); }
-      const n = jump ? H : 8; u.set([row, Math.min(H, row + n), W, H], 24); device.queue.writeBuffer(ub, 0, f); pass.setPipeline(pb); pass.setBindGroup(0, gb); pass.dispatchWorkgroups(W / 8, Math.ceil(n / 8)); pass.end(); row += n; if (row >= H) enc.copyTextureToTexture({ texture: back }, { texture: front }, [W, H]);
+      const n = jump ? H : W > 1024 ? 8 : 4; u.set([row, Math.min(H, row + n), W, H], 24); device.queue.writeBuffer(ub, 0, f); pass.setPipeline(pb); pass.setBindGroup(0, gb); pass.dispatchWorkgroups(W / 8, Math.ceil(n / 8)); pass.end(); row += n; if (row >= H) enc.copyTextureToTexture({ texture: back }, { texture: front }, [W, H]);
     },
   };
 }

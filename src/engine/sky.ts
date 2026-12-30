@@ -599,44 +599,8 @@ fn computeSkyDir(screenX: f32, screenY: f32) -> vec3<f32> {
     return vec3(dirX, dirY, dirZ);
 }`;
 
-const SKY_SHADER = /* wgsl */ `
-${SKY_SCENE_STRUCT_WGSL}
 
-${SKY_STRUCT_WGSL}
-
-@group(0) @binding(0) var<uniform> scene: SkyScene;
-@group(0) @binding(1) var<uniform> sky: Sky;
-
-${COMPUTE_SKY_DIR_WGSL}
-
-${NOISE_WGSL}
-${STARS_WGSL}
-${MOON_WGSL}
-${CLOUDS_WGSL}
-${SAMPLE_SKY_WGSL}
-
-struct VsOut {
-    @builtin(position) pos: vec4f,
-    @location(0) uv: vec2f,
-}
-
-@vertex fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
-    let positions = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
-    let p = positions[vi];
-    var out: VsOut;
-    out.pos = vec4f(p, 0, 1);
-    out.uv = p * vec2f(0.5, -0.5) + 0.5;
-    return out;
-}
-
-@fragment fn fs(in: VsOut) -> @location(0) vec4f {
-    let dir = computeSkyDir(in.uv.x, in.uv.y);
-    let color = sampleSky(dir);
-    return vec4f(color, 1);
-}
-`;
-
-export function createSky(device: GPUDevice, format: GPUTextureFormat) {
+export function createSky(device: GPUDevice) {
     const sceneBuffer = device.createBuffer({
         size: 128,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -646,54 +610,6 @@ export function createSky(device: GPUDevice, format: GPUTextureFormat) {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    const module = device.createShaderModule({ code: SKY_SHADER });
-
-    const pipeline = device.createRenderPipeline({
-        layout: "auto",
-        vertex: { module },
-        fragment: { module, targets: [{ format }] },
-        primitive: { topology: "triangle-list" },
-        depthStencil: {
-            format: "depth32float",
-            depthWriteEnabled: false,
-            depthCompare: "always",
-        },
-    });
-
-    const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-            { binding: 0, resource: { buffer: sceneBuffer } },
-            { binding: 1, resource: { buffer: skyBuffer } },
-        ],
-    });
-
-    return {
-        pipeline,
-        sceneBuffer,
-        skyBuffer,
-        bindGroup,
-        encode(encoder: GPUCommandEncoder, colorView: GPUTextureView, depthView: GPUTextureView) {
-            const pass = encoder.beginRenderPass({
-                colorAttachments: [
-                    {
-                        view: colorView,
-                        clearValue: [0, 0, 0, 1],
-                        loadOp: "clear",
-                        storeOp: "store",
-                    },
-                ],
-                depthStencilAttachment: {
-                    view: depthView,
-                    depthClearValue: 1,
-                    depthLoadOp: "clear",
-                    depthStoreOp: "store",
-                },
-            });
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, bindGroup);
-            pass.draw(3);
-            pass.end();
-        },
-    };
+    // the sky itself is drawn together with the campus (background pass in app/splat.ts), so no own drawing program here
+    return { sceneBuffer, skyBuffer };
 }
